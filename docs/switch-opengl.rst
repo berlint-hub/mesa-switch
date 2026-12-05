@@ -112,6 +112,24 @@ header) has the next ``eglSwapBuffers`` of the calling thread call
 thread the present is made on: the GL thread with GLthread on.  Overlays drawn
 there read and restore GL state without waiting for the GL thread.
 
+Texture filtering can be set for the whole process in both NVC0 and NVK (so
+also for Zink).  Both variables are read for each sampler created, so a
+sampler made before they are set keeps what it was made with:
+
+.. code-block:: sh
+
+   NOUVEAU_SWITCH_TEX_ANISO=16
+   NOUVEAU_SWITCH_TEX_HQ=1
+
+``NOUVEAU_SWITCH_TEX_ANISO=N`` (1 to 16) gives N:1 anisotropic filtering, in
+place of what the program asked for, to every sampler that filters a mipmapped
+texture linearly; ``1`` turns it off.  Samplers with depth comparison,
+unnormalized coordinates, nearest filtering or no mipmaps (2D drawing, fonts
+and post-processing; Zink's ``GL_LINEAR`` is ``maxLod`` 0.25), and in NVK
+Y'CbCr conversion or min/max reduction, keep the program's.
+``NOUVEAU_SWITCH_TEX_HQ=1`` leaves out the trilinear optimization both drivers
+otherwise give the hardware from 2:1 to 10:1 anisotropy.
+
 The optional ``GL_ARB_gl_spirv`` path remains hidden by default pending wider
 device coverage.  It may be enabled before context creation with
 ``NOUVEAU_SWITCH_GL_SPIRV=1``.
