@@ -300,7 +300,9 @@ util_queue_thread_func(void *input)
       /* wait if the queue is empty */
       while (thread_index < queue->num_threads && queue->num_queued == 0) {
          util_perfetto_thread_flush();
+         queue->has_queued_waiters++;
          cnd_wait(&queue->has_queued_cond, &queue->lock);
+         queue->has_queued_waiters--;
       }
 
       /* only kill threads that are above "num_threads" */
@@ -314,7 +316,8 @@ util_queue_thread_func(void *input)
       queue->read_idx = (queue->read_idx + 1) % queue->max_jobs;
 
       queue->num_queued--;
-      cnd_signal(&queue->has_space_cond);
+      if (queue->has_space_waiters)
+         cnd_signal(&queue->has_space_cond);
       if (job.job)
          queue->total_jobs_size -= job.job_size;
       mtx_unlock(&queue->lock);
@@ -635,7 +638,9 @@ util_queue_add_job_locked(struct util_queue *queue,
          /* Wait until there is a free slot. */
          while (queue->num_queued == queue->max_jobs) {
             util_perfetto_thread_flush();
+            queue->has_space_waiters++;
             cnd_wait(&queue->has_space_cond, &queue->lock);
+            queue->has_space_waiters--;
          }
       }
    }
@@ -653,7 +658,8 @@ util_queue_add_job_locked(struct util_queue *queue,
    queue->total_jobs_size += ptr->job_size;
 
    queue->num_queued++;
-   cnd_signal(&queue->has_queued_cond);
+   if (queue->has_queued_waiters)
+      cnd_signal(&queue->has_queued_cond);
    if (!locked)
       mtx_unlock(&queue->lock);
 }

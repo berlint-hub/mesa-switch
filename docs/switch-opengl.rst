@@ -99,6 +99,19 @@ Mesa GLthread can be controlled before EGL context creation with
 ``MESA_SWITCH_GLTHREAD=0`` or ``1``.  Gallium's threaded context remains a
 separate driver decision.
 
+With GLthread on, ``eglSwapBuffers`` on a window surface hands the present to
+the GL thread, after the frame's last batch, and returns: the program's thread
+waits only for the previous present of that surface, so it is at most a frame
+ahead of the GL thread.  A present that fails is reported by the next
+``eglSwapBuffers``.  ``MESA_SWITCH_GLTHREAD_SWAP=0``, read when the surface is
+created, presents from the calling thread instead.
+
+``horizon_egl_next_swap_hook(hook, data)`` (declare it yourself; it has no
+header) has the next ``eglSwapBuffers`` of the calling thread call
+``hook(data)`` before presenting, with the swapping context current, on the
+thread the present is made on: the GL thread with GLthread on.  Overlays drawn
+there read and restore GL state without waiting for the GL thread.
+
 The optional ``GL_ARB_gl_spirv`` path remains hidden by default pending wider
 device coverage.  It may be enabled before context creation with
 ``NOUVEAU_SWITCH_GL_SPIRV=1``.

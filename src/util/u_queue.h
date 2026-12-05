@@ -227,6 +227,11 @@ struct util_queue {
    bool create_threads_on_demand;
    cnd_t has_queued_cond;
    cnd_t has_space_cond;
+   /* Threads waiting on each condition, counted under the lock: a signal
+    * nobody waits for is a system call on Horizon, one for every job.
+    */
+   unsigned has_queued_waiters;
+   unsigned has_space_waiters;
    thrd_t *threads;
    unsigned flags;
    int num_queued;
