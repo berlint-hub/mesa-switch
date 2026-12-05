@@ -159,6 +159,13 @@ struct glthread_batch
    /** Diagnostic timestamp set immediately before queue submission. */
    uint64_t perf_submit_ns;
 
+   /**
+    * Called once the batch's commands have run, on the thread that ran them,
+    * before its fence is signalled (_mesa_glthread_flush_and_call).
+    */
+   void (*after)(struct gl_context *ctx, void *data);
+   void *after_data;
+
    /** Data contained in the command buffer. */
    uint64_t buffer[MARSHAL_MAX_CMD_BUFFER_SIZE / 8];
 };
@@ -358,6 +365,10 @@ void _mesa_glthread_init_dispatch7(struct gl_context *ctx,
 void _mesa_glthread_enable(struct gl_context *ctx);
 void _mesa_glthread_disable(struct gl_context *ctx);
 void _mesa_glthread_flush_batch(struct gl_context *ctx);
+bool _mesa_glthread_flush_and_call(struct gl_context *ctx,
+                                   void (*func)(struct gl_context *ctx,
+                                                void *data),
+                                   void *data);
 void _mesa_glthread_finish(struct gl_context *ctx);
 void _mesa_glthread_finish_before(struct gl_context *ctx, const char *func);
 bool _mesa_glthread_invalidate_zsbuf(struct gl_context *ctx);

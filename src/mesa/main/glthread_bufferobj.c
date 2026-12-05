@@ -320,6 +320,12 @@ _mesa_glthread_DeleteBuffers(struct gl_context *ctx, GLsizei n,
    }
 }
 
+/* The most data BufferData, or BufferSubData at offset 0, puts in an upload
+ * buffer rather than wait for the GL thread when it does not fit in a batch:
+ * the upload buffer is that size again until the GPU has copied it, and more
+ * takes as long to copy as the wait would. */
+#define GLTHREAD_UPLOAD_INSTEAD_OF_SYNC_MAX (8 * 1024 * 1024)
+
 /* BufferData: marshalled asynchronously */
 struct marshal_cmd_BufferData
 {
@@ -329,11 +335,56 @@ struct marshal_cmd_BufferData
    GLsizeiptr size;
    GLenum usage;
    const GLvoid *data_external_mem;
+   /* If set, the data is there (from the caller's reference), to go in
+    * with a GPU copy once the storage is made, data_null is set too and no
+    * data follows. */
+   struct gl_buffer_object *upload_buffer;
+   unsigned upload_offset;
    bool data_null; /* If set, no data follows for "data" */
    bool named;
    bool ext_dsa;
    /* Next size bytes are GLubyte data[size] */
 };
+
+/* The storage made for data in an upload buffer, which goes in only if
+ * BufferData made it: when the call fails, such as for a usage it does not
+ * take or a buffer with immutable storage, the copy would otherwise write
+ * into the storage the buffer has. The error is the call's, or the one set
+ * before it, which glGetError reports first. */
+static void
+buffer_data_from_upload(struct gl_context *ctx,
+                        const struct marshal_cmd_BufferData *restrict cmd)
+{
+   struct gl_buffer_object *upload_buffer = cmd->upload_buffer;
+   const GLenum error = ctx->ErrorValue;
+   bool made;
+
+   ctx->ErrorValue = GL_NO_ERROR;
+   if (cmd->ext_dsa) {
+      CALL_NamedBufferDataEXT(ctx->Dispatch.Current,
+                              (cmd->target_or_name, cmd->size, NULL, cmd->usage));
+   } else if (cmd->named) {
+      CALL_NamedBufferData(ctx->Dispatch.Current,
+                           (cmd->target_or_name, cmd->size, NULL, cmd->usage));
+   } else {
+      CALL_BufferData(ctx->Dispatch.Current,
+                      (cmd->target_or_name, cmd->size, NULL, cmd->usage));
+   }
+   made = ctx->ErrorValue == GL_NO_ERROR;
+   if (error != GL_NO_ERROR)
+      ctx->ErrorValue = error;
+
+   if (made) {
+      /* It takes over the reference. */
+      CALL_InternalBufferSubDataCopyMESA(ctx->Dispatch.Current,
+                                         ((GLintptr)upload_buffer,
+                                          cmd->upload_offset,
+                                          cmd->target_or_name, 0, cmd->size,
+                                          cmd->named, cmd->ext_dsa));
+   } else {
+      _mesa_reference_buffer_object(ctx, &upload_buffer, NULL);
+   }
+}
 
 uint32_t
 _mesa_unmarshal_BufferData(struct gl_context *ctx,
@@ -343,6 +394,11 @@ _mesa_unmarshal_BufferData(struct gl_context *ctx,
    const GLsizei size = cmd->size;
    const GLenum usage = cmd->usage;
    const void *data;
+
+   if (cmd->upload_buffer) {
+      buffer_data_from_upload(ctx, cmd);
+      return cmd->num_slots;
+   }
 
    if (cmd->data_null)
       data = NULL;
@@ -390,6 +446,28 @@ _mesa_marshal_BufferData_merged(GLuint target_or_name, GLsizeiptr size,
                        target_or_name == GL_EXTERNAL_VIRTUAL_MEMORY_BUFFER_AMD;
    bool copy_data = data && !external_mem;
    size_t cmd_size = sizeof(struct marshal_cmd_BufferData) + (copy_data ? size : 0);
+   struct gl_buffer_object *upload_buffer = NULL;
+   unsigned upload_offset = 0;
+
+   /* Data that does not fit in a batch would have this thread wait for the
+    * GL thread to run everything before it, then make the call itself: for
+    * Doom 3, whose vertex cache gives buffers their data this way every
+    * frame, a quarter of its thread's time on the Switch. The data goes into
+    * an upload buffer now instead, as BufferSubData's does, and from there
+    * into the storage with a GPU copy once BufferData has made it without
+    * the data (buffer_data_from_upload). */
+   if (unlikely(copy_data && cmd_size > MARSHAL_MAX_CMD_SIZE) &&
+       size > 0 && size <= GLTHREAD_UPLOAD_INSTEAD_OF_SYNC_MAX &&
+       !(named && target_or_name == 0) &&
+       ctx->Const.AllowGLThreadBufferSubDataOpt &&
+       ctx->Dispatch.Current != ctx->Dispatch.ContextLost) {
+      _mesa_glthread_upload(ctx, data, size, &upload_offset, &upload_buffer,
+                            NULL, 0);
+      if (upload_buffer) {
+         copy_data = false;
+         cmd_size = sizeof(struct marshal_cmd_BufferData);
+      }
+   }
 
    if (unlikely(size < 0 || size > INT_MAX || cmd_size > MARSHAL_MAX_CMD_SIZE ||
                 (named && target_or_name == 0))) {
@@ -411,7 +489,9 @@ _mesa_marshal_BufferData_merged(GLuint target_or_name, GLsizeiptr size,
    cmd->target_or_name = target_or_name;
    cmd->size = size;
    cmd->usage = usage;
-   cmd->data_null = !data;
+   cmd->upload_buffer = upload_buffer;
+   cmd->upload_offset = upload_offset;
+   cmd->data_null = !data || upload_buffer;
    cmd->named = named;
    cmd->ext_dsa = ext_dsa;
    cmd->data_external_mem = data;
@@ -512,10 +592,16 @@ _mesa_marshal_BufferSubData_merged(GLuint target_or_name, GLintptr offset,
    /* TODO: Handle offset == 0 && size < buffer_size.
     *       If offset == 0 and size == buffer_size, it's better to discard
     *       the buffer storage, but we don't know the buffer size in glthread.
+    *
+    * At offset 0, data that fits in a batch still goes in one, but more
+    * would have this thread wait for the GL thread to run everything before
+    * it (below), which costs more than the copy.
     */
    if (ctx->Const.AllowGLThreadBufferSubDataOpt &&
        ctx->Dispatch.Current != ctx->Dispatch.ContextLost &&
-       data && offset > 0 && size > 0) {
+       data && size > 0 &&
+       (offset > 0 || (offset == 0 && cmd_size > MARSHAL_MAX_CMD_SIZE &&
+                       size <= GLTHREAD_UPLOAD_INSTEAD_OF_SYNC_MAX))) {
       struct gl_buffer_object *upload_buffer = NULL;
       unsigned upload_offset = 0;
 

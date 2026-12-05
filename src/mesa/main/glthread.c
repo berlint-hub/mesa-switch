@@ -270,6 +270,13 @@ glthread_unmarshal_batch(void *job, void *gdata, int thread_index)
    batch->used = 0;
    batch->perf_submit_ns = 0;
 
+   if (batch->after) {
+      void (*after)(struct gl_context *, void *) = batch->after;
+
+      batch->after = NULL;
+      after(ctx, batch->after_data);
+   }
+
    if (perf_enabled) {
       const uint64_t elapsed_ns = os_time_get_nano() - perf_start_ns;
       if (perf_worker) {
@@ -516,20 +523,11 @@ glthread_finalize_batch(struct glthread_state *glthread,
    glthread->LastBindBuffer2 = NULL;
 }
 
-void
-_mesa_glthread_flush_batch(struct gl_context *ctx)
+/* Hands the batch being filled to the GL thread, even an empty one. */
+static void
+glthread_submit_batch(struct gl_context *ctx)
 {
    struct glthread_state *glthread = &ctx->GLThread;
-   if (!glthread->enabled)
-      return;
-
-   if (ctx->Dispatch.Current == ctx->Dispatch.ContextLost) {
-      _mesa_glthread_disable(ctx);
-      return;
-   }
-
-   if (!glthread->used)
-      return; /* the batch is empty */
 
    glthread_apply_thread_sched_policy(ctx, false);
    glthread_finalize_batch(glthread, &glthread->stats.num_offloaded_items);
@@ -555,6 +553,48 @@ _mesa_glthread_flush_batch(struct gl_context *ctx)
    glthread->last = glthread->next;
    glthread->next = (glthread->next + 1) % MARSHAL_MAX_BATCHES;
    glthread->next_batch = &glthread->batches[glthread->next];
+}
+
+void
+_mesa_glthread_flush_batch(struct gl_context *ctx)
+{
+   struct glthread_state *glthread = &ctx->GLThread;
+   if (!glthread->enabled)
+      return;
+
+   if (ctx->Dispatch.Current == ctx->Dispatch.ContextLost) {
+      _mesa_glthread_disable(ctx);
+      return;
+   }
+
+   if (!glthread->used)
+      return; /* the batch is empty */
+
+   glthread_submit_batch(ctx);
+}
+
+/**
+ * Submits what was given so far, even nothing, and has the GL thread call
+ * func(ctx, data) after it, without waiting: _mesa_glthread_finish then also
+ * waits for the call. False, and nothing called, when glthread is off or
+ * this is the GL thread: the caller does the work itself.
+ */
+bool
+_mesa_glthread_flush_and_call(struct gl_context *ctx,
+                              void (*func)(struct gl_context *ctx, void *data),
+                              void *data)
+{
+   struct glthread_state *glthread = &ctx->GLThread;
+
+   if (!glthread->enabled ||
+       ctx->Dispatch.Current == ctx->Dispatch.ContextLost ||
+       u_thread_is_self(glthread->queue.threads[0]))
+      return false;
+
+   glthread->next_batch->after = func;
+   glthread->next_batch->after_data = data;
+   glthread_submit_batch(ctx);
+   return true;
 }
 
 /**

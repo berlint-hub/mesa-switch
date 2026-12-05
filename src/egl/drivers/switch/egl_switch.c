@@ -63,6 +63,7 @@
 #include "util/format/u_format.h"
 #include "util/u_inlines.h"
 #include "util/u_memory.h"
+#include "util/u_queue.h"
 
 #include "frontend/api.h"
 #include "frontend/drm_driver.h"
@@ -134,7 +135,53 @@ struct switch_egl_surface
     bool allow_cpu_acquire_wait;
     bool quarantine_resources;
     int submission_error;
+
+    /* With glthread on, the GL thread presents a window surface's frame
+     * (switch_swap_buffers): signalled once it has, with the context it
+     * presented for and, if the present failed, what failed, which the next
+     * swap reports.  MESA_SWITCH_GLTHREAD_SWAP=false presents from the
+     * program's thread instead. */
+    struct util_queue_fence swapped;
+    bool glthread_swap;
+    struct st_context *swap_st;
+    const char *swap_failure;
+    /* What the present draws into the back buffer first
+     * (horizon_egl_next_swap_hook). */
+    void (*swap_hook)(void *data);
+    void *swap_hook_data;
 };
+
+/* Something to draw into the back buffer at this thread's next swap, after
+ * the frame's own commands, in the context and on the thread the present is
+ * made on: the GL thread with glthread on.  Autorun's on-screen keyboard,
+ * cursor and frame rate are drawn so (Wine's winnx_opengl.c): the program's
+ * state they read and put back is read there at once, where from the
+ * program's thread each query would wait for the GL thread to run the whole
+ * frame.  The name is the one nxvk's Horizon EGL gives it. */
+static __thread void (*switch_pending_hook)(void *data);
+static __thread void *switch_pending_hook_data;
+
+void horizon_egl_next_swap_hook(void (*hook)(void *data), void *data);
+
+void
+horizon_egl_next_swap_hook(void (*hook)(void *data), void *data)
+{
+    switch_pending_hook = hook;
+    switch_pending_hook_data = data;
+}
+
+/* Waits for a present the GL thread has yet to make for this surface and
+ * gives what failed in it, once. */
+static const char *
+switch_surface_wait_swap(struct switch_egl_surface *surface)
+{
+    const char *failure;
+
+    util_queue_fence_wait(&surface->swapped);
+    failure = surface->swap_failure;
+    surface->swap_failure = NULL;
+    return failure;
+}
 
 struct switch_framebuffer
 {
@@ -770,6 +817,11 @@ switch_egl_surface_cleanup(struct switch_egl_surface *surface)
     const bool zink_window = !is_pbuffer &&
         surface->backend == SWITCH_GL_BACKEND_ZINK;
 
+    /* A present the GL thread of a context no longer current has yet to make
+     * reads the surface and its buffers. */
+    switch_surface_wait_swap(surface);
+    util_queue_fence_destroy(&surface->swapped);
+
     if (surface->nw && !zink_window)
     {
         if (surface->quarantine_resources || surface->submission_error) {
@@ -872,10 +924,13 @@ switch_create_window_surface(_EGLDisplay *dpy,
         _eglError(EGL_BAD_ALLOC, "switch_create_window_surface: failed to allocate switch_egl_surface");
         return NULL;
     }
+    util_queue_fence_init(&surface->swapped);
     surface->cur_slot = -1;
     surface->backend = display->backend;
     surface->allow_cpu_acquire_wait =
         debug_get_bool_option("MESA_SWITCH_ACQUIRE_CPU_WAIT", false);
+    surface->glthread_swap =
+        debug_get_bool_option("MESA_SWITCH_GLTHREAD_SWAP", true);
 
     if (!_eglInitSurface(&surface->base, dpy, EGL_WINDOW_BIT, conf, attrib_list, native_window))
         goto cleanup;
@@ -1089,6 +1144,7 @@ switch_create_pbuffer_surface(_EGLDisplay *disp,
         _eglError(EGL_BAD_ALLOC, "switch_create_pbuffer_surface: failed to allocate switch_egl_surface");
         return NULL;
     }
+    util_queue_fence_init(&surface->swapped);
     surface->backend = display->backend;
 
     if (!_eglInitSurface(&surface->base, disp, EGL_PBUFFER_BIT, conf, attrib_list, NULL))
@@ -1146,6 +1202,7 @@ switch_create_pbuffer_surface(_EGLDisplay *disp,
 cleanup:
     if (fb)
         free(fb);
+    util_queue_fence_destroy(&surface->swapped);
     free(surface);
     return NULL;
 }
@@ -1808,6 +1865,10 @@ switch_swap_interval(_EGLDisplay *dpy, _EGLSurface *surf, EGLint interval)
    if (!surface->nw)
       return _eglError(EGL_BAD_SURFACE, "switch_swap_interval");
 
+   /* The swapchain or NWindow a present the GL thread has yet to make uses.
+    * What failed in it is said at the next swap. */
+   util_queue_fence_wait(&surface->swapped);
+
 #ifdef HAVE_SWITCH_ZINK
    if (surface->backend == SWITCH_GL_BACKEND_ZINK) {
       surface->kopper_info.initial_swap_interval = interval;
@@ -1957,6 +2018,9 @@ switch_resize_surface(_EGLDisplay *dpy, _EGLSurface *surf,
     const uint32_t old_height = surface->base.Height;
     Result rc;
 
+    /* A present the GL thread has yet to make, of the buffers replaced here.
+     * What failed in it is said at the next swap; a lost surface here. */
+    util_queue_fence_wait(&surface->swapped);
     if (surface->base.Lost)
         return _eglError(EGL_BAD_SURFACE,
                          "switch_resize_surface: surface is lost");
@@ -2117,32 +2181,29 @@ switch_resize_surface(_EGLDisplay *dpy, _EGLSurface *surf,
     return EGL_TRUE;
 }
 
-static EGLBoolean
-switch_swap_buffers(_EGLDisplay *dpy, _EGLSurface *surf)
+/* The present itself, on the thread the pipe context is used from: the
+ * program's with glthread off, the GL thread with it on
+ * (switch_present_on_glthread).  NULL once the frame went, or what failed,
+ * for eglSwapBuffers to report as EGL_BAD_SURFACE. */
+static const char *
+switch_present(struct switch_egl_surface *surface, struct st_context *st)
 {
-   (void)dpy;
-   CALLED();
-   struct switch_egl_surface *surface = switch_egl_surface(surf);
-   struct switch_egl_context *context =
-      switch_egl_context(surface->base.CurrentContext);
+   if (surface->swap_hook) {
+      void (*hook)(void *data) = surface->swap_hook;
 
-   if (surface->base.Lost)
-      return _eglError(EGL_BAD_SURFACE, "switch_swap_buffers: surface is lost");
-
-   if (!context || !context->st)
-      return _eglError(EGL_BAD_CONTEXT,
-                       "switch_swap_buffers: surface has no current context");
-
-   /* Drain queued draws before inspecting or presenting the back buffer. */
-   _mesa_glthread_finish(context->st->ctx);
+      surface->swap_hook = NULL;
+      hook(surface->swap_hook_data);
+      /* From the program's thread with glthread on, what the hook drew was
+       * only queued; on the GL thread this returns at once. */
+      _mesa_glthread_finish(st->ctx);
+   }
 
    if (!surface->nw) {
-      st_context_flush(context->st, ST_FLUSH_END_OF_FRAME, NULL, NULL, NULL);
-      if (switch_record_context_error(context->st, surface,
+      st_context_flush(st, ST_FLUSH_END_OF_FRAME, NULL, NULL, NULL);
+      if (switch_record_context_error(st, surface,
                                       "pbuffer swap flush"))
-         return _eglError(EGL_BAD_SURFACE,
-                          "switch_swap_buffers: pbuffer flush failed");
-      return EGL_TRUE;
+         return "switch_swap_buffers: pbuffer flush failed";
+      return NULL;
    }
 
 #ifdef HAVE_SWITCH_ZINK
@@ -2150,27 +2211,24 @@ switch_swap_buffers(_EGLDisplay *dpy, _EGLSurface *surf)
       struct pipe_resource *back =
          surface->attachments[ST_ATTACHMENT_BACK_LEFT];
       if (!back) {
-         st_manager_validate_framebuffers(context->st);
+         st_manager_validate_framebuffers(st);
          back = surface->attachments[ST_ATTACHMENT_BACK_LEFT];
       }
       if (!back)
-         return _eglError(EGL_BAD_SURFACE,
-                          "switch_swap_buffers: no zink back buffer");
+         return "switch_swap_buffers: no zink back buffer";
 
       struct switch_zink_before_flush_args args = {
-         .pipe = context->st->pipe,
+         .pipe = st->pipe,
          .resource = back,
       };
-      st_context_flush(context->st, ST_FLUSH_END_OF_FRAME, NULL,
+      st_context_flush(st, ST_FLUSH_END_OF_FRAME, NULL,
                        switch_zink_flush_resource_before_submit, &args);
-      context->st->screen->flush_frontbuffer(context->st->screen,
-                                             context->st->pipe, back, 0, 0,
-                                             surface->drawable, 0, NULL);
-      if (switch_record_context_error(context->st, surface, "zink present") ||
+      st->screen->flush_frontbuffer(st->screen, st->pipe, back, 0, 0,
+                                    surface->drawable, 0, NULL);
+      if (switch_record_context_error(st, surface, "zink present") ||
           !zink_kopper_check(back)) {
          surface->base.Lost = EGL_TRUE;
-         return _eglError(EGL_BAD_SURFACE,
-                          "switch_swap_buffers: zink present failed");
+         return "switch_swap_buffers: zink present failed";
       }
 
       if (surface->attachments[ST_ATTACHMENT_FRONT_LEFT]) {
@@ -2180,14 +2238,14 @@ switch_swap_buffers(_EGLDisplay *dpy, _EGLSurface *surf)
       }
 
       p_atomic_inc(&surface->drawable->stamp);
-      st_context_invalidate_state(context->st, ST_INVALIDATE_FB_STATE);
-      return EGL_TRUE;
+      st_context_invalidate_state(st, ST_INVALIDATE_FB_STATE);
+      return NULL;
    }
 #endif
 
    if (surface->cur_slot < 0) {
       TRACE("Nothing to do\n");
-      return EGL_TRUE;
+      return NULL;
    }
 
    if (!surface->nw || surface->cur_slot >= NUM_BUFFERS ||
@@ -2196,14 +2254,13 @@ switch_swap_buffers(_EGLDisplay *dpy, _EGLSurface *surf)
                              surface->cur_slot);
       NvMultiFence release_fence = {0};
       const enum switch_release_status release_status =
-         switch_prepare_release_fence(context->st, surface, &release_fence);
+         switch_prepare_release_fence(st, surface, &release_fence);
       if (release_status != SWITCH_RELEASE_GPU_ERROR)
          switch_surface_cancel_dequeued(
             surface, release_fence.num_fences ? &release_fence : NULL,
             "invalid queue state");
       surface->base.Lost = EGL_TRUE;
-      return _eglError(EGL_BAD_SURFACE,
-                       "switch_swap_buffers: invalid buffer slot");
+      return "switch_swap_buffers: invalid buffer slot";
    }
 
    /* Keep the exact rendered attachment while the native release fence is
@@ -2213,15 +2270,14 @@ switch_swap_buffers(_EGLDisplay *dpy, _EGLSurface *surf)
       surface->attachments[ST_ATTACHMENT_BACK_LEFT];
 
    TRACE("Flushing context\n");
-   st_context_flush(context->st, ST_FLUSH_END_OF_FRAME, NULL, NULL, NULL);
-   if (switch_record_context_error(context->st, surface, "swap flush"))
-      return _eglError(EGL_BAD_SURFACE,
-                       "switch_swap_buffers: GPU submission failed");
+   st_context_flush(st, ST_FLUSH_END_OF_FRAME, NULL, NULL, NULL);
+   if (switch_record_context_error(st, surface, "swap flush"))
+      return "switch_swap_buffers: GPU submission failed";
 
    NvMultiFence mf = {0};
    NvFence fence = {.id = UINT32_MAX};
    const int fence_ret =
-      nouveau_switch_context_get_cpu_fence(context->st->pipe, &fence);
+      nouveau_switch_context_get_cpu_fence(st->pipe, &fence);
    if (!fence_ret) {
       NvFence *surf_fence = &surface->fences[surface->cur_slot];
       if (surf_fence->id != fence.id || surf_fence->value != fence.value) {
@@ -2233,14 +2289,12 @@ switch_swap_buffers(_EGLDisplay *dpy, _EGLSurface *surf)
       TRACE("No native work for this frame; using an empty release fence\n");
    } else {
       struct pipe_fence_handle *wait_fence = NULL;
-      st_context_flush(context->st, ST_FLUSH_END_OF_FRAME | ST_FLUSH_WAIT,
+      st_context_flush(st, ST_FLUSH_END_OF_FRAME | ST_FLUSH_WAIT,
                        &wait_fence, NULL, NULL);
       if (wait_fence)
-         context->st->screen->fence_reference(context->st->screen, &wait_fence,
-                                              NULL);
-      if (switch_record_context_error(context->st, surface, "swap CPU wait"))
-         return _eglError(EGL_BAD_SURFACE,
-                          "switch_swap_buffers: GPU wait failed");
+         st->screen->fence_reference(st->screen, &wait_fence, NULL);
+      if (switch_record_context_error(st, surface, "swap CPU wait"))
+         return "switch_swap_buffers: GPU wait failed";
       mesa_logw_once("egl-switch present: render resource had no native "
                      "syncpoint; used a CPU render wait");
    }
@@ -2253,8 +2307,7 @@ switch_swap_buffers(_EGLDisplay *dpy, _EGLSurface *surf)
       switch_surface_cancel_dequeued(surface, mf.num_fences ? &mf : NULL,
                                      "queue failed");
       surface->base.Lost = EGL_TRUE;
-      return _eglError(EGL_BAD_SURFACE,
-                       "switch_swap_buffers: nwindowQueueBuffer failed");
+      return "switch_swap_buffers: nwindowQueueBuffer failed";
    }
 
    // Update framebuffer state
@@ -2266,8 +2319,70 @@ switch_swap_buffers(_EGLDisplay *dpy, _EGLSurface *surf)
    /* Defer attachment validation to the next draw; eager validation would
     * dequeue an NWindow buffer here.
     */
-   st_context_invalidate_state(context->st, ST_INVALIDATE_FB_STATE);
+   st_context_invalidate_state(st, ST_INVALIDATE_FB_STATE);
 
+   return NULL;
+}
+
+static void
+switch_present_on_glthread(struct gl_context *ctx, void *data)
+{
+   struct switch_egl_surface *surface = data;
+
+   (void)ctx;
+   surface->swap_failure = switch_present(surface, surface->swap_st);
+   util_queue_fence_signal(&surface->swapped);
+}
+
+static EGLBoolean
+switch_swap_buffers(_EGLDisplay *dpy, _EGLSurface *surf)
+{
+   (void)dpy;
+   CALLED();
+   struct switch_egl_surface *surface = switch_egl_surface(surf);
+   struct switch_egl_context *context =
+      switch_egl_context(surface->base.CurrentContext);
+   void (*hook)(void *data) = switch_pending_hook;
+   void *hook_data = switch_pending_hook_data;
+   const char *failure;
+
+   switch_pending_hook = NULL;
+
+   /* The present before, if the GL thread has yet to make it: this thread
+    * goes on with the next frame while the GL thread runs the last one, but
+    * never more than a frame ahead.  What failed in it is said now. */
+   failure = switch_surface_wait_swap(surface);
+   if (failure)
+      return _eglError(EGL_BAD_SURFACE, failure);
+
+   if (surface->base.Lost)
+      return _eglError(EGL_BAD_SURFACE, "switch_swap_buffers: surface is lost");
+
+   if (!context || !context->st)
+      return _eglError(EGL_BAD_CONTEXT,
+                       "switch_swap_buffers: surface has no current context");
+
+   surface->swap_hook = hook;
+   surface->swap_hook_data = hook_data;
+
+   /* With glthread on, the GL thread presents once it has run the frame's
+    * last commands, and this thread does not wait for it to: the frame's GL
+    * work and the next one's game work overlap.  An empty batch is submitted
+    * too, so a glFlush just before the swap does not make it synchronous. */
+   if (surface->nw && surface->glthread_swap) {
+      surface->swap_st = context->st;
+      util_queue_fence_reset(&surface->swapped);
+      if (_mesa_glthread_flush_and_call(context->st->ctx,
+                                        switch_present_on_glthread, surface))
+         return EGL_TRUE;
+      util_queue_fence_signal(&surface->swapped);
+   }
+
+   /* Drain queued draws before inspecting or presenting the back buffer. */
+   _mesa_glthread_finish(context->st->ctx);
+   failure = switch_present(surface, context->st);
+   if (failure)
+      return _eglError(EGL_BAD_SURFACE, failure);
    return EGL_TRUE;
 }
 
