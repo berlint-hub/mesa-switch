@@ -25,6 +25,7 @@
 #include "util/u_helpers.h"
 #include "util/u_inlines.h"
 #include "util/u_transfer.h"
+#include "util/u_debug.h"
 #include "util/format_srgb.h"
 
 #include "compiler/nir/nir.h"
@@ -480,11 +481,52 @@ nv50_tsc_wrap_mode(unsigned wrap)
    }
 }
 
+/* Texture filtering the process sets for every program it runs (Horizon;
+ * NVK reads the same two, nvk_sampler.c), read for each sampler made, so
+ * also after the driver has started:
+ *
+ *   NOUVEAU_SWITCH_TEX_ANISO=N  N:1 anisotropic filtering (1 turns it off) in
+ *                               place of the program's, for the samplers that
+ *                               filter mipmapped textures linearly
+ *   NOUVEAU_SWITCH_TEX_HQ=1     without the trilinear optimization the
+ *                               hardware is given at 2:1 to 10:1
+ */
+static int64_t
+switch_tex_aniso(void)
+{
+   return debug_get_num_option("NOUVEAU_SWITCH_TEX_ANISO", 0);
+}
+
+static bool
+switch_tex_hq(void)
+{
+   return debug_get_bool_option("NOUVEAU_SWITCH_TEX_HQ", false);
+}
+
+/* The sampler's anisotropy, NOUVEAU_SWITCH_TEX_ANISO's when it sets one.
+ * Not for depth comparison, unnormalized coordinates, or a texture filtered
+ * without mipmaps or with the nearest texel, which 2D drawing, fonts and
+ * post-processing use: those keep the program's. */
+static unsigned
+nv50_sampler_max_anisotropy(const struct pipe_sampler_state *cso)
+{
+   const int64_t forced = switch_tex_aniso();
+
+   if (forced <= 0 ||
+       cso->min_img_filter != PIPE_TEX_FILTER_LINEAR ||
+       cso->min_mip_filter == PIPE_TEX_MIPFILTER_NONE ||
+       cso->compare_mode != PIPE_TEX_COMPARE_NONE ||
+       cso->unnormalized_coords)
+      return cso->max_anisotropy;
+   return MIN2(forced, 16);
+}
+
 void *
 nv50_sampler_state_create(struct pipe_context *pipe,
                           const struct pipe_sampler_state *cso)
 {
    struct nv50_tsc_entry *so = MALLOC_STRUCT(nv50_tsc_entry);
+   const unsigned max_anisotropy = nv50_sampler_max_anisotropy(cso);
    float f[2];
 
    so->id = -1;
@@ -543,19 +585,21 @@ nv50_sampler_state_create(struct pipe_context *pipe,
          so->tsc[1] |= GM204_TSC_1_REDUCTION_MODE_MAX;
    }
 
-   if (cso->max_anisotropy >= 16)
+   if (max_anisotropy >= 16)
       so->tsc[0] |= (7 << 20);
    else
-   if (cso->max_anisotropy >= 12)
+   if (max_anisotropy >= 12)
       so->tsc[0] |= (6 << 20);
    else {
-      so->tsc[0] |= (cso->max_anisotropy >> 1) << 20;
+      so->tsc[0] |= (max_anisotropy >> 1) << 20;
 
-      if (cso->max_anisotropy >= 4)
-         so->tsc[1] |= 6 << G80_TSC_1_TRILIN_OPT__SHIFT;
-      else
-      if (cso->max_anisotropy >= 2)
-         so->tsc[1] |= 4 << G80_TSC_1_TRILIN_OPT__SHIFT;
+      if (!switch_tex_hq()) {
+         if (max_anisotropy >= 4)
+            so->tsc[1] |= 6 << G80_TSC_1_TRILIN_OPT__SHIFT;
+         else
+         if (max_anisotropy >= 2)
+            so->tsc[1] |= 4 << G80_TSC_1_TRILIN_OPT__SHIFT;
+      }
    }
 
    if (cso->compare_mode == PIPE_TEX_COMPARE_R_TO_TEXTURE) {

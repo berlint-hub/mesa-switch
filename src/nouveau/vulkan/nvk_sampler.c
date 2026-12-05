@@ -12,6 +12,7 @@
 #include "vk_sampler.h"
 
 #include "util/bitpack_helpers.h"
+#include "util/u_debug.h"
 #include "util/format/format_utils.h"
 #include "util/format_srgb.h"
 
@@ -143,12 +144,60 @@ vk_to_9097_trilin_opt(float max_anisotropy)
    return 0;
 }
 
+/* Texture filtering the process sets for every program it runs (Horizon;
+ * nvc0 reads the same two, nv50_state.c), read for each sampler made, so
+ * also after the driver has started:
+ *
+ *   NOUVEAU_SWITCH_TEX_ANISO=N  N:1 anisotropic filtering (1 turns it off) in
+ *                               place of the program's, for the samplers that
+ *                               filter mipmapped textures linearly
+ *   NOUVEAU_SWITCH_TEX_HQ=1     without the trilinear optimization the
+ *                               hardware is given at 2:1 to 10:1
+ */
+static int64_t
+switch_tex_aniso(void)
+{
+   return debug_get_num_option("NOUVEAU_SWITCH_TEX_ANISO", 0);
+}
+
+static bool
+switch_tex_hq(void)
+{
+   return debug_get_bool_option("NOUVEAU_SWITCH_TEX_HQ", false);
+}
+
+/* Whether the sampler filters anisotropically, and up to what (*max), with
+ * NOUVEAU_SWITCH_TEX_ANISO's anisotropy when it sets one.  Not for depth
+ * comparison, unnormalized coordinates, Y'CbCr conversion, min/max reduction,
+ * or a texture filtered with the nearest texel or without mipmaps (Zink's
+ * GL_LINEAR is maxLod 0.25), which 2D drawing, fonts and post-processing use:
+ * those keep the program's. */
+static bool
+nvk_sampler_anisotropy(const struct vk_sampler_state *state, float *max)
+{
+   const int64_t forced = switch_tex_aniso();
+
+   if (forced <= 0 ||
+       state->min_filter != VK_FILTER_LINEAR ||
+       state->max_lod <= 0.25f ||
+       state->compare_enable ||
+       state->unnormalized_coordinates ||
+       state->has_ycbcr_conversion ||
+       state->reduction_mode != VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE) {
+      *max = state->max_anisotropy;
+      return state->anisotropy_enable;
+   }
+   *max = MIN2(forced, 16);
+   return forced > 1;
+}
 
 static struct nvk_sampler_header
 nvk_sampler_get_header(const struct nvk_physical_device *pdev,
                        const struct vk_sampler_state *state)
 {
    struct nvk_sampler_header samp = {};
+   float max_anisotropy;
+   const bool anisotropy = nvk_sampler_anisotropy(state, &max_anisotropy);
 
    SAMP_SET_U(samp, NV9097, 0, ADDRESS_U,
               vk_to_9097_address_mode(state->address_mode_u));
@@ -167,9 +216,9 @@ nvk_sampler_get_header(const struct nvk_physical_device *pdev,
    SAMP_SET_E(samp, NV9097, 0, FONT_FILTER_WIDTH, SIZE_2);
    SAMP_SET_E(samp, NV9097, 0, FONT_FILTER_HEIGHT, SIZE_2);
 
-   if (state->anisotropy_enable) {
+   if (anisotropy) {
       SAMP_SET_U(samp, NV9097, 0, MAX_ANISOTROPY,
-                 vk_to_9097_max_anisotropy(state->max_anisotropy));
+                 vk_to_9097_max_anisotropy(max_anisotropy));
    }
 
    switch (state->mag_filter) {
@@ -188,7 +237,7 @@ nvk_sampler_get_header(const struct nvk_physical_device *pdev,
       SAMP_SET_E(samp, NV9097, 1, MIN_FILTER, MIN_POINT);
       break;
    case VK_FILTER_LINEAR:
-      if (state->anisotropy_enable)
+      if (anisotropy)
          SAMP_SET_E(samp, NV9097, 1, MIN_FILTER, MIN_ANISO);
       else
          SAMP_SET_E(samp, NV9097, 1, MIN_FILTER, MIN_LINEAR);
@@ -241,8 +290,10 @@ nvk_sampler_get_header(const struct nvk_physical_device *pdev,
       SAMP_SET_E(samp, NVA097, 1, FLOAT_COORD_NORMALIZATION,
                                   USE_HEADER_SETTING);
    }
-   SAMP_SET_U(samp, NV9097, 1, TRILIN_OPT,
-              vk_to_9097_trilin_opt(state->max_anisotropy));
+   if (!switch_tex_hq()) {
+      SAMP_SET_U(samp, NV9097, 1, TRILIN_OPT,
+                 vk_to_9097_trilin_opt(max_anisotropy));
+   }
 
    SAMP_SET_UF(samp, NV9097, 2, MIN_LOD_CLAMP, state->min_lod);
    SAMP_SET_UF(samp, NV9097, 2, MAX_LOD_CLAMP, state->max_lod);
