@@ -170,6 +170,46 @@ horizon_egl_next_swap_hook(void (*hook)(void *data), void *data)
     switch_pending_hook_data = data;
 }
 
+/* The present a hook is drawing for, on the thread the present is made on
+ * (switch_present), and what failed in a present the hook asked for
+ * (horizon_egl_present_from_hook). */
+static __thread struct switch_egl_surface *switch_hook_surface;
+static __thread struct st_context *switch_hook_st;
+static __thread const char *switch_hook_failure;
+
+static const char *switch_present_frame(struct switch_egl_surface *surface,
+                                        struct st_context *st);
+
+int horizon_egl_present_from_hook(void);
+
+/* From the hook horizon_egl_next_swap_hook set, on the thread the present is
+ * made on: presents what the back buffer holds now, as the swap would, ahead
+ * of the frame the swap presents, and leaves the hook a new back buffer to
+ * draw that frame into.  Autorun's frame generation shows the frame it made
+ * between the program's last two so (Wine's winnx_opengl.c): with a swap
+ * interval of 1, a refresh before the program's own.  1 once it went; 0
+ * outside a hook, for a surface that is not a window's, or when the present
+ * failed, which the swap then reports, the surface being lost. */
+int
+horizon_egl_present_from_hook(void)
+{
+    struct switch_egl_surface *surface = switch_hook_surface;
+    struct st_context *st = switch_hook_st;
+    const char *failure;
+
+    if (!surface || !st || switch_hook_failure || !surface->nw)
+        return 0;
+    /* From the program's thread with glthread on, what the hook drew was
+     * only queued; on the GL thread this returns at once. */
+    _mesa_glthread_finish(st->ctx);
+    failure = switch_present_frame(surface, st);
+    if (failure) {
+        switch_hook_failure = failure;
+        return 0;
+    }
+    return 1;
+}
+
 /* Waits for a present the GL thread has yet to make for this surface and
  * gives what failed in it, once. */
 static const char *
@@ -2181,23 +2221,12 @@ switch_resize_surface(_EGLDisplay *dpy, _EGLSurface *surf,
     return EGL_TRUE;
 }
 
-/* The present itself, on the thread the pipe context is used from: the
- * program's with glthread off, the GL thread with it on
- * (switch_present_on_glthread).  NULL once the frame went, or what failed,
- * for eglSwapBuffers to report as EGL_BAD_SURFACE. */
+/* What the back buffer holds, presented: for the frame the swap presents, and
+ * for one a hook presents ahead of it (horizon_egl_present_from_hook).  NULL
+ * once it went, or what failed. */
 static const char *
-switch_present(struct switch_egl_surface *surface, struct st_context *st)
+switch_present_frame(struct switch_egl_surface *surface, struct st_context *st)
 {
-   if (surface->swap_hook) {
-      void (*hook)(void *data) = surface->swap_hook;
-
-      surface->swap_hook = NULL;
-      hook(surface->swap_hook_data);
-      /* From the program's thread with glthread on, what the hook drew was
-       * only queued; on the GL thread this returns at once. */
-      _mesa_glthread_finish(st->ctx);
-   }
-
    if (!surface->nw) {
       st_context_flush(st, ST_FLUSH_END_OF_FRAME, NULL, NULL, NULL);
       if (switch_record_context_error(st, surface,
@@ -2322,6 +2351,38 @@ switch_present(struct switch_egl_surface *surface, struct st_context *st)
    st_context_invalidate_state(st, ST_INVALIDATE_FB_STATE);
 
    return NULL;
+}
+
+/* The present itself, on the thread the pipe context is used from: the
+ * program's with glthread off, the GL thread with it on
+ * (switch_present_on_glthread).  NULL once the frame went, or what failed,
+ * for eglSwapBuffers to report as EGL_BAD_SURFACE. */
+static const char *
+switch_present(struct switch_egl_surface *surface, struct st_context *st)
+{
+   if (surface->swap_hook) {
+      void (*hook)(void *data) = surface->swap_hook;
+      const char *failure;
+
+      surface->swap_hook = NULL;
+      switch_hook_surface = surface;
+      switch_hook_st = st;
+      switch_hook_failure = NULL;
+      hook(surface->swap_hook_data);
+      /* From the program's thread with glthread on, what the hook drew was
+       * only queued; on the GL thread this returns at once. */
+      _mesa_glthread_finish(st->ctx);
+      failure = switch_hook_failure;
+      switch_hook_surface = NULL;
+      switch_hook_st = NULL;
+      switch_hook_failure = NULL;
+      /* A present the hook asked for failed: the surface is lost, and this
+       * swap says so. */
+      if (failure)
+         return failure;
+   }
+
+   return switch_present_frame(surface, st);
 }
 
 static void
