@@ -153,6 +153,9 @@ vk_to_9097_trilin_opt(float max_anisotropy)
  *                               filter mipmapped textures linearly
  *   NOUVEAU_SWITCH_TEX_HQ=1     without the trilinear optimization the
  *                               hardware is given at 2:1 to 10:1
+ *   NOUVEAU_SWITCH_TEX_CLAMP_LOD_BIAS=1
+ *                               a negative mipLodBias of the sampler is 0, as
+ *                               DXVK's clampNegativeLodBias
  */
 static int64_t
 switch_tex_aniso(void)
@@ -164,6 +167,12 @@ static bool
 switch_tex_hq(void)
 {
    return debug_get_bool_option("NOUVEAU_SWITCH_TEX_HQ", false);
+}
+
+static bool
+switch_tex_clamp_lod_bias(void)
+{
+   return debug_get_bool_option("NOUVEAU_SWITCH_TEX_CLAMP_LOD_BIAS", false);
 }
 
 /* Whether the sampler filters anisotropically, and up to what (*max), with
@@ -280,7 +289,9 @@ nvk_sampler_get_header(const struct nvk_physical_device *pdev,
       }
    }
 
-   SAMP_SET_SF(samp, NV9097, 1, MIP_LOD_BIAS, state->mip_lod_bias);
+   SAMP_SET_SF(samp, NV9097, 1, MIP_LOD_BIAS,
+               state->mip_lod_bias < 0.0f && switch_tex_clamp_lod_bias() ?
+               0.0f : state->mip_lod_bias);
 
    assert(pdev->info.cls_eng3d >= KEPLER_A);
    if (state->unnormalized_coordinates) {

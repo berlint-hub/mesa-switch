@@ -120,6 +120,7 @@ sampler made before they are set keeps what it was made with:
 
    NOUVEAU_SWITCH_TEX_ANISO=16
    NOUVEAU_SWITCH_TEX_HQ=1
+   NOUVEAU_SWITCH_TEX_CLAMP_LOD_BIAS=1
 
 ``NOUVEAU_SWITCH_TEX_ANISO=N`` (1 to 16) gives N:1 anisotropic filtering, in
 place of what the program asked for, to every sampler that filters a mipmapped
@@ -129,6 +130,11 @@ and post-processing; Zink's ``GL_LINEAR`` is ``maxLod`` 0.25), and in NVK
 Y'CbCr conversion or min/max reduction, keep the program's.
 ``NOUVEAU_SWITCH_TEX_HQ=1`` leaves out the trilinear optimization both drivers
 otherwise give the hardware from 2:1 to 10:1 anisotropy.
+``NOUVEAU_SWITCH_TEX_CLAMP_LOD_BIAS=1`` makes a negative LOD bias of every
+sampler 0, as DXVK's ``clampNegativeLodBias`` does: a game that sharpens
+textures with one (``GL_TEXTURE_LOD_BIAS``, Direct3D's
+``D3DSAMP_MIPMAPLODBIAS``, Vulkan's ``mipLodBias``) no longer shimmers.  A bias
+the shader gives its texture lookup is not a sampler's and is kept.
 
 The optional ``GL_ARB_gl_spirv`` path remains hidden by default pending wider
 device coverage.  It may be enabled before context creation with
