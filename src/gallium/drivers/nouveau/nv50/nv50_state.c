@@ -490,6 +490,10 @@ nv50_tsc_wrap_mode(unsigned wrap)
  *                               filter mipmapped textures linearly
  *   NOUVEAU_SWITCH_TEX_HQ=1     without the trilinear optimization the
  *                               hardware is given at 2:1 to 10:1
+ *   NOUVEAU_SWITCH_TEX_CLAMP_LOD_BIAS=1
+ *                               a negative LOD bias of the sampler is 0, as
+ *                               DXVK's clampNegativeLodBias: textures a game
+ *                               sharpens that way no longer shimmer
  */
 static int64_t
 switch_tex_aniso(void)
@@ -501,6 +505,12 @@ static bool
 switch_tex_hq(void)
 {
    return debug_get_bool_option("NOUVEAU_SWITCH_TEX_HQ", false);
+}
+
+static bool
+switch_tex_clamp_lod_bias(void)
+{
+   return debug_get_bool_option("NOUVEAU_SWITCH_TEX_CLAMP_LOD_BIAS", false);
 }
 
 /* The sampler's anisotropy, NOUVEAU_SWITCH_TEX_ANISO's when it sets one.
@@ -608,7 +618,10 @@ nv50_sampler_state_create(struct pipe_context *pipe,
       so->tsc[0] |= (nvgl_comparison_op(cso->compare_func) & 0x7) << 10;
    }
 
-   f[0] = CLAMP(cso->lod_bias, -16.0f, 15.0f);
+   f[0] = cso->lod_bias;
+   if (f[0] < 0.0f && switch_tex_clamp_lod_bias())
+      f[0] = 0.0f;
+   f[0] = CLAMP(f[0], -16.0f, 15.0f);
    so->tsc[1] |= ((int)(f[0] * 256.0f) & 0x1fff) << 12;
 
    f[0] = CLAMP(cso->min_lod, 0.0f, 15.0f);
