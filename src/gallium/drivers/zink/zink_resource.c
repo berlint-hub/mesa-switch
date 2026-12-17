@@ -2543,23 +2543,31 @@ zink_transfer_copy_bufimage(struct zink_context *ctx,
 ALWAYS_INLINE static void
 align_offset_size(const VkDeviceSize alignment, VkDeviceSize *offset, VkDeviceSize *size, VkDeviceSize obj_size)
 {
-   VkDeviceSize align = *offset % alignment;
-   if (alignment - 1 > *offset)
-      *offset = 0;
-   else
-      *offset -= align, *size += align;
-   align = alignment - (*size % alignment);
-   if (*offset + *size + align > obj_size)
-      *size = obj_size - *offset;
-   else
-      *size += align;
+   /* The atoms the range touches, up to the end of the memory: an offset
+    * inside the first atom used to start at 0 without the size growing by
+    * it, which left the last bytes of the range out. */
+   VkDeviceSize start = *offset - *offset % alignment;
+   VkDeviceSize end = *offset + *size;
+   if (end % alignment)
+      end += alignment - end % alignment;
+   if (end > obj_size)
+      end = obj_size;
+   *offset = start;
+   *size = end > start ? end - start : 0;
 }
 
+/* offset is in the object's memory, which a slab shares with others: the
+ * range is clamped to the end of that memory, not to the object's own size
+ * as before, which for an object past the start of its slab made the size
+ * wrap around and the range run to the end of the whole slab. On the
+ * Switch, where host memory is cached and not coherent, every byte of a
+ * range is a cache line cleaned or invalidated (mesa-switch's Horizon
+ * winsys). */
 VkMappedMemoryRange
 zink_resource_init_mem_range(struct zink_screen *screen, struct zink_resource_object *obj, VkDeviceSize offset, VkDeviceSize size)
 {
    assert(obj->size);
-   align_offset_size(screen->info.props.limits.nonCoherentAtomSize, &offset, &size, obj->size);
+   align_offset_size(screen->info.props.limits.nonCoherentAtomSize, &offset, &size, zink_bo_get_size(obj->bo));
    VkMappedMemoryRange range = {
       VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
       NULL,
@@ -3083,7 +3091,13 @@ zink_transfer_flush_region(struct pipe_context *pctx,
          assert(src_offset + size <= res->obj->size);
       }
       if (!m->obj->coherent) {
-         VkMappedMemoryRange range = zink_resource_init_mem_range(screen, m->obj, m->obj->offset, m->obj->size);
+         /* What was written, for a buffer: a game's glBufferSubData of a
+          * few kilobytes into a vertex buffer of megabytes flushed the whole
+          * buffer, and in Prey on the Switch cleaning the CPU cache for it
+          * took half of the driver thread's time. */
+         VkMappedMemoryRange range = m->obj->is_buffer && size ?
+            zink_resource_init_mem_range(screen, m->obj, m->obj->offset + src_offset, size) :
+            zink_resource_init_mem_range(screen, m->obj, m->obj->offset, m->obj->size);
          if (VKSCR(FlushMappedMemoryRanges)(screen->dev, 1, &range) != VK_SUCCESS) {
             mesa_loge("ZINK: vkFlushMappedMemoryRanges failed");
          }
