@@ -211,6 +211,34 @@ glthread_update_global_locking(struct gl_context *ctx)
    ctx->GLThread.LockGlobalMutexes = lock_mutexes;
 }
 
+/**
+ * Calls what _mesa_glthread_flush_and_call was given, which makes GL calls of
+ * its own on this thread through its dispatch.
+ *
+ * glBegin and glEnd change only ctx->Dispatch.Current while glthread is on:
+ * this thread's dispatch is set once, as a batch starts. In a batch that
+ * starts between the two it stays the table that does nothing for most calls
+ * even after glEnd, and one that starts while a display list is compiled has
+ * the table that records. So the dispatch is set again here, and a primitive
+ * the program left open is closed for the call and opened again after it.
+ */
+static void
+glthread_call_after(struct gl_context *ctx,
+                    void (*after)(struct gl_context *, void *), void *data)
+{
+   const GLenum open = ctx->Driver.CurrentExecPrimitive;
+   const bool lost = ctx->Dispatch.Current == ctx->Dispatch.ContextLost;
+   const bool reopen = !lost && _mesa_inside_begin_end(ctx);
+
+   if (reopen)
+      _mesa_End();
+   _mesa_glapi_set_dispatch(lost ? ctx->Dispatch.ContextLost
+                                 : ctx->Dispatch.Exec);
+   after(ctx, data);
+   if (reopen)
+      _mesa_Begin(open);
+}
+
 static void
 glthread_unmarshal_batch(void *job, void *gdata, int thread_index)
 {
@@ -274,7 +302,7 @@ glthread_unmarshal_batch(void *job, void *gdata, int thread_index)
       void (*after)(struct gl_context *, void *) = batch->after;
 
       batch->after = NULL;
-      after(ctx, batch->after_data);
+      glthread_call_after(ctx, after, batch->after_data);
    }
 
    if (perf_enabled) {
