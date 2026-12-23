@@ -92,6 +92,11 @@ fn generate_dep_graph(sm: &ShaderModelInfo, instrs: &[Instr]) -> DepGraph {
 
                 latency =
                     max(latency, estimate_variable_latency(sm, &instr.op));
+                if is_tex_read(&instr.op) {
+                    // Ask for all textures there are registers for before
+                    // using the first of them
+                    latency = max(latency, TEX_WAIT_CYCLES);
+                }
 
                 g.add_edge(ip, r_ip, EdgeLabel { latency });
             }

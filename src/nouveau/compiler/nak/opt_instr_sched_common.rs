@@ -247,6 +247,19 @@ pub fn estimate_block_weight(cfg: &CFG<BasicBlock>, block_idx: usize) -> u64 {
     10_f32.powf((loop_depth + 1.0).log2()) as u64
 }
 
+/// How long a texture read may keep a warp waiting on a GPU that is busy.
+///
+/// What estimate_variable_latency() says is how long it takes at least. That
+/// does for telling what to do meanwhile, but not for telling what it costs to
+/// wait for one texture after the other: on a GM20B at work it's between 300
+/// and 1000 cycles.
+pub const TEX_WAIT_CYCLES: u32 = 600;
+
+/// If the instruction returns something that was read from a texture
+pub fn is_tex_read(op: &Op) -> bool {
+    matches!(op, Op::Tex(_) | Op::Tld(_) | Op::Tld4(_) | Op::Txd(_))
+}
+
 /// Try to guess how many cycles a variable latency instruction will take
 ///
 /// These values are based on the cycle estimates from ["Dissecting the NVidia
