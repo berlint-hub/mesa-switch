@@ -77,6 +77,24 @@ nvk_loaderless_GetInstanceProcAddr(VkInstance instance, const char *pName);
 
 extern VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
 nvk_loaderless_GetDeviceProcAddr(VkDevice device, const char *pName);
+
+/* Where the screens made from now on take their Vulkan functions from, for a
+ * program this driver is linked into that has something to put between them
+ * and NVK, as a layer does with a loader: Autorun's frame generation serves
+ * their swapchains so (Wine's winnx_gl_present.h).  NULL for NVK's own. */
+static PFN_vkGetInstanceProcAddr switch_instance_proc;
+static PFN_vkGetDeviceProcAddr switch_device_proc;
+
+void horizon_zink_set_vulkan(PFN_vkGetInstanceProcAddr instance_proc,
+                             PFN_vkGetDeviceProcAddr device_proc);
+
+void
+horizon_zink_set_vulkan(PFN_vkGetInstanceProcAddr instance_proc,
+                        PFN_vkGetDeviceProcAddr device_proc)
+{
+   switch_instance_proc = instance_proc && device_proc ? instance_proc : NULL;
+   switch_device_proc = instance_proc && device_proc ? device_proc : NULL;
+}
 #elif DETECT_OS_WINDOWS
 #include <io.h>
 #define VK_LIBNAME "vulkan-1.dll"
@@ -3437,8 +3455,10 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
    u_trace_state_init();
 
 #if DETECT_OS_SWITCH
-   screen->vk_GetInstanceProcAddr = nvk_loaderless_GetInstanceProcAddr;
-   screen->vk_GetDeviceProcAddr = nvk_loaderless_GetDeviceProcAddr;
+   screen->vk_GetInstanceProcAddr = switch_instance_proc ?
+      switch_instance_proc : nvk_loaderless_GetInstanceProcAddr;
+   screen->vk_GetDeviceProcAddr = switch_device_proc ?
+      switch_device_proc : nvk_loaderless_GetDeviceProcAddr;
 #else
    screen->loader_lib = util_dl_open(VK_LIBNAME);
    if (!screen->loader_lib) {
