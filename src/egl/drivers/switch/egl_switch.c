@@ -74,6 +74,8 @@
 #include "mesa/glapi/glapi/glapi.h"
 
 #define NUM_BUFFERS 3
+/* What a presenter may ask for (horizon_egl_set_presenter). */
+#define MAX_BUFFERS 8
 #define SWITCH_CONTEXT_DESTROY_TIMEOUT_NS UINT64_C(5000000000)
 
 #ifdef DEBUG
@@ -125,12 +127,17 @@ struct switch_egl_surface
 
     NWindow* nw;
     s32 cur_slot;
-    struct pipe_resource *buffers[NUM_BUFFERS];
+    /* What shows the buffers, instead of nw, and what it asked for could not
+     * be had (horizon_egl_set_presenter). */
+    void *presenter;
+    bool presenter_failed;
+    unsigned buffer_count;
+    struct pipe_resource *buffers[MAX_BUFFERS];
     /* Only populated if an NWindow failure leaves a replacement set with
      * uncertain compositor ownership.  Such memory must stay alive until
      * process teardown because Horizon has no force-detach primitive. */
-    struct pipe_resource *quarantined_buffers[NUM_BUFFERS];
-    NvFence fences[NUM_BUFFERS];
+    struct pipe_resource *quarantined_buffers[MAX_BUFFERS];
+    NvFence fences[MAX_BUFFERS];
 
     bool allow_cpu_acquire_wait;
     bool quarantine_resources;
@@ -168,6 +175,54 @@ horizon_egl_next_swap_hook(void (*hook)(void *data), void *data)
 {
     switch_pending_hook = hook;
     switch_pending_hook_data = data;
+}
+
+/* Another way to the screen for nvc0's window surfaces, which a program this
+ * driver is linked into can offer: it shows their buffers itself.  Autorun's
+ * frame generation makes frames between them, with NVK, and shows those too
+ * (Wine's winnx_gl_present.h).  While it is open for a surface it has the
+ * surface's window, which none of the surface's buffers are in then.
+ *
+ * Everything but horizon_egl_set_presenter itself is called on the thread the
+ * surface's context is used from, the GL thread with glthread on, and no
+ * buffer is asked for before the last one was queued or canceled.  Zink's
+ * swapchains can be had from Vulkan (horizon_zink_set_vulkan). */
+struct horizon_egl_presenter
+{
+    /* Its size, for one written for another version of this. */
+    uint32_t size;
+    /* How many buffers a surface of this size is to have for it, more than
+     * the window's, or 0 when it is not to show it.  Asked after each frame,
+     * so that a surface can go over to it, and back, while it is in use. */
+    uint32_t (*wanted)(NWindow *nw, uint32_t width, uint32_t height);
+    /* Takes the window for these buffers.  NULL when it cannot, and leaves
+     * the window without any then. */
+    void *(*open)(NWindow *nw, uint32_t width, uint32_t height,
+                  const NvGraphicBuffer *buffers, uint32_t count,
+                  uint32_t interval);
+    /* Returns once nothing reads the buffers any more. */
+    void (*close)(void *presenter);
+    /* As nwindowDequeueBuffer, nwindowCancelBuffer, nwindowQueueBuffer and
+     * nwindowSetSwapInterval.  A frame that could not be queued is lost, and
+     * wanted says 0 from then on. */
+    bool (*dequeue)(void *presenter, int32_t *slot, NvMultiFence *fence);
+    void (*cancel)(void *presenter, int32_t slot, const NvMultiFence *fence);
+    bool (*queue)(void *presenter, int32_t slot, const NvMultiFence *fence);
+    void (*interval)(void *presenter, uint32_t interval);
+};
+
+static const struct horizon_egl_presenter *switch_presenter;
+
+bool horizon_egl_set_presenter(const struct horizon_egl_presenter *presenter);
+
+/* Before the first surface is made, and not taken back. */
+bool
+horizon_egl_set_presenter(const struct horizon_egl_presenter *presenter)
+{
+    if (!presenter || presenter->size != sizeof(*presenter))
+        return false;
+    switch_presenter = presenter;
+    return true;
 }
 
 /* The present a hook is drawing for, on the thread the present is made on
@@ -292,7 +347,11 @@ switch_surface_cancel_dequeued(struct switch_egl_surface *surface,
         return true;
 
     const s32 slot = surface->cur_slot;
-    Result rc = nwindowCancelBuffer(surface->nw, slot, release_fence);
+    Result rc = 0;
+    if (surface->presenter)
+        switch_presenter->cancel(surface->presenter, slot, release_fence);
+    else
+        rc = nwindowCancelBuffer(surface->nw, slot, release_fence);
     (void)reason;
 
     if (R_FAILED(rc)) {
@@ -409,20 +468,33 @@ switch_prepare_release_fence(struct st_context *st,
 }
 
 struct switch_window_buffer_set {
-    struct pipe_resource *resources[NUM_BUFFERS];
-    NvGraphicBuffer native[NUM_BUFFERS];
+    unsigned count;
+    struct pipe_resource *resources[MAX_BUFFERS];
+    NvGraphicBuffer native[MAX_BUFFERS];
 };
+
+/* Those from the count-th on are let go of. */
+static void
+switch_window_buffer_set_trim(struct switch_window_buffer_set *set,
+                              unsigned count)
+{
+    for (unsigned i = count; i < MAX_BUFFERS; i++)
+        pipe_resource_reference(&set->resources[i], NULL);
+    set->count = MIN2(set->count, count);
+}
 
 static void
 switch_window_buffer_set_finish(struct switch_window_buffer_set *set)
 {
-    for (unsigned i = 0; i < NUM_BUFFERS; i++)
-        pipe_resource_reference(&set->resources[i], NULL);
+    switch_window_buffer_set_trim(set, 0);
 }
 
+/* As many as asked for, or the window's three when there is no memory for the
+ * others. */
 static bool
 switch_window_buffer_set_create(struct switch_framebuffer *fb,
                                 uint32_t width, uint32_t height,
+                                unsigned count,
                                 struct switch_window_buffer_set *set)
 {
     struct pipe_screen *screen = fb->base.fscreen->screen;
@@ -444,35 +516,40 @@ switch_window_buffer_set_create(struct switch_framebuffer *fb,
 
     memset(set, 0, sizeof(*set));
 
-    for (unsigned i = 0; i < NUM_BUFFERS; i++) {
+    for (unsigned i = 0; i < count; i++) {
         set->resources[i] = screen->resource_create(screen, &templ);
-        if (!set->resources[i]) {
-            switch_window_buffer_set_finish(set);
-            return false;
-        }
-
-        if (nouveau_switch_resource_get_buffer(set->resources[i],
+        if (!set->resources[i] ||
+            nouveau_switch_resource_get_buffer(set->resources[i],
                                                &set->native[i])) {
-            switch_window_buffer_set_finish(set);
-            return false;
+            const unsigned kept = i >= NUM_BUFFERS ? NUM_BUFFERS : 0;
+            switch_window_buffer_set_trim(set, kept);
+            return kept;
         }
+        set->count = i + 1;
     }
 
     return true;
 }
 
-static Result
-switch_nwindow_configure_buffer_set(NWindow *nw,
-                                    const NvGraphicBuffer native[NUM_BUFFERS])
+/* The surface's own, the window's three at most, with references of their
+ * own. */
+static bool
+switch_window_buffer_set_take(struct switch_egl_surface *surface,
+                              struct switch_window_buffer_set *set)
 {
+    memset(set, 0, sizeof(*set));
+
     for (unsigned i = 0; i < NUM_BUFFERS; i++) {
-        Result rc = nwindowConfigureBuffer(nw, i,
-                                           (NvGraphicBuffer *)&native[i]);
-        if (R_FAILED(rc))
-            return rc;
+        pipe_resource_reference(&set->resources[i], surface->buffers[i]);
+        if (nouveau_switch_resource_get_buffer(set->resources[i],
+                                               &set->native[i])) {
+            switch_window_buffer_set_finish(set);
+            return false;
+        }
+        set->count = i + 1;
     }
 
-    return 0;
+    return true;
 }
 
 static void
@@ -481,11 +558,80 @@ switch_window_buffer_set_quarantine(struct switch_egl_surface *surface,
 {
     surface->quarantine_resources = true;
     surface->base.Lost = EGL_TRUE;
-    for (unsigned i = 0; i < NUM_BUFFERS; i++) {
+    for (unsigned i = 0; i < MAX_BUFFERS; i++) {
         assert(!surface->quarantined_buffers[i]);
         surface->quarantined_buffers[i] = set->resources[i];
         set->resources[i] = NULL;
     }
+    set->count = 0;
+}
+
+/* The buffers become the surface's; the ones it had are let go of. */
+static void
+switch_surface_give_buffers(struct switch_egl_surface *surface,
+                            struct switch_window_buffer_set *set)
+{
+    for (unsigned i = 0; i < MAX_BUFFERS; i++) {
+        pipe_resource_reference(&surface->buffers[i], NULL);
+        surface->buffers[i] = set->resources[i];
+        set->resources[i] = NULL;
+    }
+    surface->buffer_count = set->count;
+    set->count = 0;
+}
+
+/* How many buffers the surface is to have at this size: as many as the
+ * presenter asks for, or the window's. */
+static unsigned
+switch_surface_wants_buffers(struct switch_egl_surface *surface,
+                             uint32_t width, uint32_t height)
+{
+    const uint32_t count = !switch_presenter ? 0 :
+        switch_presenter->wanted(surface->nw, width, height);
+
+    if (count <= NUM_BUFFERS || count > MAX_BUFFERS) {
+        /* It has another try once it asks again. */
+        surface->presenter_failed = false;
+        return NUM_BUFFERS;
+    }
+    return surface->presenter_failed ? NUM_BUFFERS : count;
+}
+
+/* The buffers go to what shows the surface: the presenter when there are more
+ * than the window takes, and the window when it has no use for them, without
+ * those it does not take.  Neither has any before. */
+static Result
+switch_surface_attach_buffers(struct switch_egl_surface *surface,
+                              uint32_t width, uint32_t height,
+                              struct switch_window_buffer_set *set)
+{
+    if (set->count > NUM_BUFFERS) {
+        surface->presenter =
+            switch_presenter->open(surface->nw, width, height, set->native,
+                                   set->count, surface->base.SwapInterval);
+        if (surface->presenter)
+            return 0;
+        switch_window_buffer_set_trim(set, NUM_BUFFERS);
+    }
+
+    Result rc = nwindowSetDimensions(surface->nw, width, height);
+    if (R_SUCCEEDED(rc))
+        rc = nwindowSetSwapInterval(surface->nw, surface->base.SwapInterval);
+    for (unsigned i = 0; R_SUCCEEDED(rc) && i < set->count; i++)
+        rc = nwindowConfigureBuffer(surface->nw, i, &set->native[i]);
+    return rc;
+}
+
+/* And back, none of them dequeued. */
+static Result
+switch_surface_detach_buffers(struct switch_egl_surface *surface)
+{
+    if (surface->presenter) {
+        switch_presenter->close(surface->presenter);
+        surface->presenter = NULL;
+        return 0;
+    }
+    return nwindowReleaseBuffers(surface->nw);
 }
 
 static void
@@ -506,7 +652,7 @@ switch_surface_invalidate_window_attachments(struct switch_egl_surface *surface,
         }
     }
 
-    for (unsigned i = 0; i < NUM_BUFFERS; i++) {
+    for (unsigned i = 0; i < MAX_BUFFERS; i++) {
         surface->fences[i].id = UINT32_MAX;
         surface->fences[i].value = 0;
     }
@@ -731,8 +877,15 @@ switch_st_framebuffer_validate(struct st_context *st, struct pipe_frontend_drawa
 
                     NvMultiFence acquire_fence = {0};
                     s32 slot = -1;
-                    Result rc = nwindowDequeueBuffer(surface->nw, &slot,
-                                                     &acquire_fence);
+                    Result rc = 0;
+                    if (!surface->presenter)
+                        rc = nwindowDequeueBuffer(surface->nw, &slot,
+                                                  &acquire_fence);
+                    else if (!switch_presenter->dequeue(surface->presenter,
+                                                        &slot,
+                                                        &acquire_fence))
+                        rc = MAKERESULT(Module_Libnx,
+                                        LibnxError_BadGfxDequeueBuffer);
                     if (R_FAILED(rc)) {
                         switch_present_failure(surface,
                                                "nwindowDequeueBuffer",
@@ -745,7 +898,7 @@ switch_st_framebuffer_validate(struct st_context *st, struct pipe_frontend_drawa
 
                     surface->cur_slot = slot;
 
-                    if (slot < 0 || slot >= NUM_BUFFERS ||
+                    if (slot < 0 || slot >= (s32)surface->buffer_count ||
                         !surface->buffers[slot]) {
                         switch_present_failure(surface,
                                                "invalid dequeued buffer slot",
@@ -795,6 +948,12 @@ switch_st_framebuffer_validate(struct st_context *st, struct pipe_frontend_drawa
                     res = surface->buffers[slot];
                     break;
                 }
+                case ST_ATTACHMENT_FRONT_LEFT:
+                    /* None of these buffers was presented yet: any other one
+                     * than the back buffer, for a program that once read or
+                     * drew the front one and has it validated since. */
+                    res = surface->buffers[surface->cur_slot == 0];
+                    break;
                 case ST_ATTACHMENT_DEPTH_STENCIL:
                 case ST_ATTACHMENT_ACCUM:
                 {
@@ -871,6 +1030,9 @@ switch_egl_surface_cleanup(struct switch_egl_surface *surface)
             mesa_loge("egl-switch present: retaining lost surface and all "
                       "registered resources (GPU error=%d, slot=%d)",
                       surface->submission_error, surface->cur_slot);
+            /* The window has none of them then. */
+            if (surface->presenter)
+                switch_surface_detach_buffers(surface);
             return;
         }
 
@@ -889,6 +1051,8 @@ switch_egl_surface_cleanup(struct switch_egl_surface *surface)
                 mesa_loge("egl-switch present: retaining lost surface slot "
                           "%d and its resources after GPU error %d",
                           surface->cur_slot, surface->submission_error);
+                if (surface->presenter)
+                    switch_surface_detach_buffers(surface);
                 return;
             }
             if (release_status == SWITCH_RELEASE_LIFECYCLE_FLUSH)
@@ -902,7 +1066,7 @@ switch_egl_surface_cleanup(struct switch_egl_surface *surface)
                 return;
             }
         }
-        Result rc = nwindowReleaseBuffers(surface->nw);
+        Result rc = switch_surface_detach_buffers(surface);
         if (R_FAILED(rc)) {
             switch_present_failure(surface, "nwindowReleaseBuffers",
                                    (int)rc);
@@ -932,10 +1096,10 @@ switch_egl_surface_cleanup(struct switch_egl_surface *surface)
         pipe_resource_reference(&surface->attachments[i], NULL);
     }
 
-    for (i = 0; i < NUM_BUFFERS; i ++)
+    for (i = 0; i < MAX_BUFFERS; i ++)
         pipe_resource_reference(&surface->buffers[i], NULL);
 
-    for (i = 0; i < NUM_BUFFERS; i ++)
+    for (i = 0; i < MAX_BUFFERS; i ++)
         pipe_resource_reference(&surface->quarantined_buffers[i], NULL);
 
     if (surface->drawable) {
@@ -1003,6 +1167,8 @@ switch_create_window_surface(_EGLDisplay *dpy,
     surface->base.Height = height;
     fb->display = display;
     fb->surface = surface;
+    fb->base.visual = &config->stvis;
+    fb->base.fscreen = display->fscreen;
     fb->template.target = display->backend == SWITCH_GL_BACKEND_ZINK ?
                           PIPE_TEXTURE_2D : PIPE_TEXTURE_RECT;
     fb->template.format = config->stvis.color_format;
@@ -1029,30 +1195,25 @@ switch_create_window_surface(_EGLDisplay *dpy,
 #endif
         /* NVC0 exports its render targets directly to NWindow. */
         fb->template.bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SHARED;
-        for (i = 0; i < NUM_BUFFERS; i ++)
-        {
+        for (i = 0; i < MAX_BUFFERS; i ++)
             surface->fences[i].id = UINT32_MAX;
-            surface->buffers[i] = display->fscreen->screen->resource_create(display->fscreen->screen, &fb->template);
-            if (!surface->buffers[i])
-            {
-                _eglError(EGL_BAD_ALLOC, "switch_create_window_surface: failed to allocate framebuffers");
-                goto cleanup;
-            }
 
-            NvGraphicBuffer grbuf;
-            int err = nouveau_switch_resource_get_buffer(surface->buffers[i], &grbuf);
-            if (err != 0)
-            {
-                _eglError(EGL_BAD_ALLOC, "switch_create_window_surface: nouveau_switch_resource_get_buffer failed");
-                goto cleanup;
-            }
+        const unsigned count =
+            switch_surface_wants_buffers(surface, width, height);
+        struct switch_window_buffer_set set;
+        if (!switch_window_buffer_set_create(fb, width, height, count, &set))
+        {
+            _eglError(EGL_BAD_ALLOC, "switch_create_window_surface: failed to allocate framebuffers");
+            goto cleanup;
+        }
 
-            rc = nwindowConfigureBuffer(surface->nw, i, &grbuf);
-            if (R_FAILED(rc)) {
-                _eglError(EGL_BAD_NATIVE_WINDOW,
-                          "switch_create_window_surface: nwindowConfigureBuffer failed");
-                goto cleanup;
-            }
+        rc = switch_surface_attach_buffers(surface, width, height, &set);
+        surface->presenter_failed = count > NUM_BUFFERS && !surface->presenter;
+        switch_surface_give_buffers(surface, &set);
+        if (R_FAILED(rc)) {
+            _eglError(EGL_BAD_NATIVE_WINDOW,
+                      "switch_create_window_surface: nwindowConfigureBuffer failed");
+            goto cleanup;
         }
 #ifdef HAVE_SWITCH_ZINK
     }
@@ -1062,13 +1223,11 @@ switch_create_window_surface(_EGLDisplay *dpy,
     surface->cur_slot = -1;
 
     // Setup the pipe_frontend_drawable
-    fb->base.visual = &config->stvis;
     fb->base.flush_front = switch_st_framebuffer_flush_front;
     fb->base.validate = switch_st_framebuffer_validate;
     fb->base.flush_swapbuffers = switch_st_framebuffer_flush_swapbuffers;
     p_atomic_set(&fb->base.stamp, 0);
     fb->base.ID = p_atomic_inc_return(&drifb_ID);
-    fb->base.fscreen = display->fscreen;
 
     return &surface->base;
 
@@ -1937,6 +2096,11 @@ switch_swap_interval(_EGLDisplay *dpy, _EGLSurface *surf, EGLint interval)
    }
 #endif
 
+   if (surface->presenter) {
+      switch_presenter->interval(surface->presenter, interval);
+      return EGL_TRUE;
+   }
+
    Result rc = nwindowSetSwapInterval(surface->nw, interval);
    if (R_FAILED(rc)) {
       switch_present_failure(surface, "nwindowSetSwapInterval", (int)rc);
@@ -2043,101 +2207,77 @@ switch_resize_zink_surface(struct switch_egl_surface *surface,
 }
 #endif
 
-static EGLBoolean
-switch_resize_surface(_EGLDisplay *dpy, _EGLSurface *surf,
-                      EGLint width, EGLint height)
+/* New buffers for an nvc0 window surface, of another size or for something
+ * else that shows them, count of them.  On the thread the context is used
+ * from.  NULL once it has them; or what failed and EGL's name for it, the
+ * surface as it was or lost. */
+static const char *
+switch_replace_window_buffers(struct switch_egl_surface *surface,
+                              struct st_context *st,
+                              uint32_t width, uint32_t height,
+                              unsigned count, EGLint *error)
 {
-    (void)dpy;
-    struct switch_egl_surface *surface = switch_egl_surface(surf);
-    struct switch_egl_context *context =
-        switch_egl_context(surface->base.CurrentContext);
     struct switch_framebuffer *fb = switch_framebuffer(surface->drawable);
     struct switch_window_buffer_set replacement = {0};
     struct switch_window_buffer_set rollback = {0};
     const uint32_t old_width = surface->base.Width;
     const uint32_t old_height = surface->base.Height;
+    const bool resized = width != old_width || height != old_height;
     Result rc;
 
-    /* A present the GL thread has yet to make, of the buffers replaced here.
-     * What failed in it is said at the next swap; a lost surface here. */
-    util_queue_fence_wait(&surface->swapped);
-    if (surface->base.Lost)
-        return _eglError(EGL_BAD_SURFACE,
-                         "switch_resize_surface: surface is lost");
-    if (!surface->nw || !context || !context->st || !fb ||
-        width <= 0 || height <= 0 ||
-        width > UINT16_MAX || height > UINT16_MAX)
-        return _eglError(EGL_BAD_PARAMETER,
-                         "switch_resize_surface: invalid arguments");
-    if ((uint32_t)width == old_width && (uint32_t)height == old_height)
-        return EGL_TRUE;
-
-#ifdef HAVE_SWITCH_ZINK
-    if (surface->backend == SWITCH_GL_BACKEND_ZINK)
-        return switch_resize_zink_surface(surface, context, fb,
-                                          width, height);
-#endif
-
     /* Allocate/export every replacement before disturbing the live NWindow.
-     * This makes ordinary allocation failures completely transactional. */
-    if (!switch_window_buffer_set_create(fb, width, height, &replacement))
-        return _eglError(EGL_BAD_ALLOC,
-                         "switch_resize_surface: replacement allocation failed");
+     * This makes ordinary allocation failures completely transactional.
+     * Without memory for them, a surface that keeps its size can go on with
+     * the ones it has. */
+    if (!switch_window_buffer_set_create(fb, width, height, count,
+                                         &replacement) &&
+        (resized || !switch_window_buffer_set_take(surface, &replacement))) {
+        *error = EGL_BAD_ALLOC;
+        return "switch_resize_surface: replacement allocation failed";
+    }
 
-    _mesa_glthread_finish(context->st->ctx);
+    *error = EGL_BAD_SURFACE;
+    _mesa_glthread_finish(st->ctx);
 
     if (surface->cur_slot >= 0) {
         NvMultiFence release_fence = {0};
         const enum switch_release_status release_status =
-            switch_prepare_release_fence(context->st, surface,
-                                         &release_fence);
+            switch_prepare_release_fence(st, surface, &release_fence);
         if (release_status == SWITCH_RELEASE_GPU_ERROR) {
             switch_window_buffer_set_finish(&replacement);
-            return _eglError(EGL_BAD_SURFACE,
-                             "switch_resize_surface: GPU release failed");
+            return "switch_resize_surface: GPU release failed";
         }
         if (!switch_surface_cancel_dequeued(
                 surface,
                 release_fence.num_fences ? &release_fence : NULL,
                 "surface resize")) {
             switch_window_buffer_set_finish(&replacement);
-            return _eglError(EGL_BAD_SURFACE,
-                             "switch_resize_surface: buffer cancellation failed");
+            return "switch_resize_surface: buffer cancellation failed";
         }
     } else {
         /* There may still be deferred draws which do not currently reference
          * a dequeued color image.  Drain them before old depth/accum resources
          * or registered presentation buffers can be released. */
         struct pipe_fence_handle *wait_fence = NULL;
-        st_context_flush(context->st,
-                         ST_FLUSH_END_OF_FRAME | ST_FLUSH_WAIT,
+        st_context_flush(st, ST_FLUSH_END_OF_FRAME | ST_FLUSH_WAIT,
                          &wait_fence, NULL, NULL);
         if (wait_fence)
-            context->st->screen->fence_reference(context->st->screen,
-                                                  &wait_fence, NULL);
-        if (switch_record_context_error(context->st, surface,
-                                        "resize drain")) {
+            st->screen->fence_reference(st->screen, &wait_fence, NULL);
+        if (switch_record_context_error(st, surface, "resize drain")) {
             switch_window_buffer_set_finish(&replacement);
-            return _eglError(EGL_BAD_SURFACE,
-                             "switch_resize_surface: GPU drain failed");
+            return "switch_resize_surface: GPU drain failed";
         }
     }
 
-    /* Keep independent references for rollback.  NWindow owns only the NvMap
-     * registration metadata, not Gallium resource lifetimes. */
-    for (unsigned i = 0; i < NUM_BUFFERS; i++) {
-        pipe_resource_reference(&rollback.resources[i], surface->buffers[i]);
-        if (nouveau_switch_resource_get_buffer(rollback.resources[i],
-                                               &rollback.native[i])) {
-            switch_window_buffer_set_finish(&rollback);
-            switch_window_buffer_set_finish(&replacement);
-            surface->base.Lost = EGL_TRUE;
-            return _eglError(EGL_BAD_SURFACE,
-                             "switch_resize_surface: rollback export failed");
-        }
+    /* Keep independent references for rollback, to the window.  NWindow owns
+     * only the NvMap registration metadata, not Gallium resource lifetimes. */
+    if (!switch_window_buffer_set_take(surface, &rollback)) {
+        switch_window_buffer_set_finish(&replacement);
+        surface->base.Lost = EGL_TRUE;
+        return "switch_resize_surface: rollback export failed";
     }
 
-    rc = nwindowReleaseBuffers(surface->nw);
+    rc = switch_surface_detach_buffers(surface);
     if (R_FAILED(rc)) {
         switch_present_failure(surface, "resize nwindowReleaseBuffers",
                                (int)rc);
@@ -2146,28 +2286,23 @@ switch_resize_surface(_EGLDisplay *dpy, _EGLSurface *surf,
          * storage may be recycled. */
         switch_window_buffer_set_quarantine(surface, &replacement);
         switch_window_buffer_set_finish(&rollback);
-        return _eglError(EGL_BAD_SURFACE,
-                         "switch_resize_surface: NWindow release failed");
+        return "switch_resize_surface: NWindow release failed";
     }
 
-    rc = nwindowSetDimensions(surface->nw, width, height);
-    if (R_SUCCEEDED(rc))
-        rc = switch_nwindow_configure_buffer_set(surface->nw,
-                                                  replacement.native);
+    rc = switch_surface_attach_buffers(surface, width, height, &replacement);
+    if (count > NUM_BUFFERS && !surface->presenter)
+        surface->presenter_failed = true;
 
     if (R_FAILED(rc)) {
         const Result configure_error = rc;
 
         /* A partial configure has compositor references to replacement BOs.
          * Detach it before attempting to restore the last known-good set. */
-        Result release_rc = nwindowReleaseBuffers(surface->nw);
+        Result release_rc = switch_surface_detach_buffers(surface);
         Result restore_rc = release_rc;
         if (R_SUCCEEDED(restore_rc))
-            restore_rc = nwindowSetDimensions(surface->nw,
-                                               old_width, old_height);
-        if (R_SUCCEEDED(restore_rc))
-            restore_rc = switch_nwindow_configure_buffer_set(surface->nw,
-                                                               rollback.native);
+            restore_rc = switch_surface_attach_buffers(surface, old_width,
+                                                       old_height, &rollback);
 
         if (R_FAILED(release_rc)) {
             /* Replacement registrations may still be live. */
@@ -2183,34 +2318,28 @@ switch_resize_surface(_EGLDisplay *dpy, _EGLSurface *surf,
             /* Old buffers may be partially registered after rollback.  Their
              * primary surface references deliberately remain intact. */
             switch_window_buffer_set_finish(&rollback);
-            mesa_loge("egl-switch present: resize to %dx%d failed (0x%x) "
+            mesa_loge("egl-switch present: resize to %ux%u failed (0x%x) "
                       "and rollback failed (0x%x); surface quarantined",
                       width, height, configure_error, restore_rc);
-            return _eglError(EGL_BAD_SURFACE,
-                             "switch_resize_surface: reconfiguration and rollback failed");
+            return "switch_resize_surface: reconfiguration and rollback failed";
         }
 
         surface->cur_slot = -1;
-        switch_surface_invalidate_window_attachments(surface, context->st,
-                                                      false);
-        switch_window_buffer_set_finish(&rollback);
-        mesa_logw("egl-switch present: resize to %dx%d failed (0x%x); "
+        switch_surface_invalidate_window_attachments(surface, st, false);
+        switch_surface_give_buffers(surface, &rollback);
+        mesa_logw("egl-switch present: resize to %ux%u failed (0x%x); "
                   "restored %ux%u buffer set",
                   width, height, configure_error, old_width, old_height);
-        return _eglError(EGL_BAD_ALLOC,
-                         "switch_resize_surface: NWindow reconfiguration failed");
+        *error = EGL_BAD_ALLOC;
+        return "switch_resize_surface: NWindow reconfiguration failed";
     }
 
     /* Transfer replacement registrations before releasing the old
      * resources. BO destruction waits for native reads/writes and
      * quarantines storage if completion is unknown.
      */
-    switch_surface_invalidate_window_attachments(surface, context->st, true);
-    for (unsigned i = 0; i < NUM_BUFFERS; i++) {
-        pipe_resource_reference(&surface->buffers[i], NULL);
-        surface->buffers[i] = replacement.resources[i];
-        replacement.resources[i] = NULL;
-    }
+    switch_surface_invalidate_window_attachments(surface, st, resized);
+    switch_surface_give_buffers(surface, &replacement);
     switch_window_buffer_set_finish(&rollback);
 
     fb->template.width0 = width;
@@ -2218,7 +2347,72 @@ switch_resize_surface(_EGLDisplay *dpy, _EGLSurface *surf,
     surface->base.Width = width;
     surface->base.Height = height;
     surface->cur_slot = -1;
+    return NULL;
+}
+
+static EGLBoolean
+switch_resize_surface(_EGLDisplay *dpy, _EGLSurface *surf,
+                      EGLint width, EGLint height)
+{
+    (void)dpy;
+    struct switch_egl_surface *surface = switch_egl_surface(surf);
+    struct switch_egl_context *context =
+        switch_egl_context(surface->base.CurrentContext);
+    struct switch_framebuffer *fb = switch_framebuffer(surface->drawable);
+    const char *failure;
+    EGLint error;
+
+    /* A present the GL thread has yet to make, of the buffers replaced here.
+     * What failed in it is said at the next swap; a lost surface here. */
+    util_queue_fence_wait(&surface->swapped);
+    if (surface->base.Lost)
+        return _eglError(EGL_BAD_SURFACE,
+                         "switch_resize_surface: surface is lost");
+    if (!surface->nw || !context || !context->st || !fb ||
+        width <= 0 || height <= 0 ||
+        width > UINT16_MAX || height > UINT16_MAX)
+        return _eglError(EGL_BAD_PARAMETER,
+                         "switch_resize_surface: invalid arguments");
+    if (width == surface->base.Width && height == surface->base.Height)
+        return EGL_TRUE;
+
+#ifdef HAVE_SWITCH_ZINK
+    if (surface->backend == SWITCH_GL_BACKEND_ZINK)
+        return switch_resize_zink_surface(surface, context, fb,
+                                          width, height);
+#endif
+
+    failure = switch_replace_window_buffers(
+        surface, context->st, width, height,
+        switch_surface_wants_buffers(surface, width, height), &error);
+    if (failure)
+        return _eglError(error, failure);
     return EGL_TRUE;
+}
+
+/* After a frame of an nvc0 window surface: it goes over to the presenter, or
+ * back to the window, once that is what is wanted, with new buffers for it
+ * and the depth and stencil it has.  NULL, or what failed for a surface that
+ * is lost by it. */
+static const char *
+switch_follow_presenter(struct switch_egl_surface *surface,
+                        struct st_context *st)
+{
+    const uint32_t width = surface->base.Width, height = surface->base.Height;
+    const unsigned count = switch_surface_wants_buffers(surface, width, height);
+    const char *failure;
+    EGLint error;
+
+    if ((count > NUM_BUFFERS) == (surface->presenter != NULL))
+        return NULL;
+    failure = switch_replace_window_buffers(surface, st, width, height, count,
+                                            &error);
+    if (!failure)
+        return NULL;
+    mesa_loge("egl-switch present: %s", failure);
+    /* As it was, and not tried again with each frame. */
+    surface->presenter_failed = true;
+    return surface->base.Lost ? failure : NULL;
 }
 
 /* What the back buffer holds, presented: for the frame the swap presents, and
@@ -2277,7 +2471,7 @@ switch_present_frame(struct switch_egl_surface *surface, struct st_context *st)
       return NULL;
    }
 
-   if (!surface->nw || surface->cur_slot >= NUM_BUFFERS ||
+   if (!surface->nw || surface->cur_slot >= (s32)surface->buffer_count ||
        !surface->buffers[surface->cur_slot]) {
       switch_present_failure(surface, "invalid queued buffer slot",
                              surface->cur_slot);
@@ -2330,7 +2524,13 @@ switch_present_frame(struct switch_egl_surface *surface, struct st_context *st)
 
    TRACE("Queuing buffer\n");
    const s32 queued_slot = surface->cur_slot;
-   Result rc = nwindowQueueBuffer(surface->nw, queued_slot, &mf);
+   Result rc = 0;
+   if (surface->presenter)
+      /* A frame it could not take is lost, and the surface goes back to the
+       * window below. */
+      switch_presenter->queue(surface->presenter, queued_slot, &mf);
+   else
+      rc = nwindowQueueBuffer(surface->nw, queued_slot, &mf);
    if (R_FAILED(rc)) {
       switch_present_failure(surface, "nwindowQueueBuffer", (int)rc);
       switch_surface_cancel_dequeued(surface, mf.num_fences ? &mf : NULL,
@@ -2350,7 +2550,7 @@ switch_present_frame(struct switch_egl_surface *surface, struct st_context *st)
     */
    st_context_invalidate_state(st, ST_INVALIDATE_FB_STATE);
 
-   return NULL;
+   return switch_follow_presenter(surface, st);
 }
 
 /* The present itself, on the thread the pipe context is used from: the
