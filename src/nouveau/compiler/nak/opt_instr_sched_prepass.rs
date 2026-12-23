@@ -5,9 +5,11 @@ use crate::api::{GetDebugFlags, DEBUG};
 use crate::ir::*;
 use crate::liveness::{BlockLiveness, LiveSet, Liveness, SimpleLiveness};
 use crate::opt_instr_sched_common::{
-    calc_statistics, estimate_variable_latency, side_effect_type, DepGraph,
-    EdgeLabel, FutureReadyInstr, ReadyInstr, SideEffect,
+    calc_statistics, estimate_block_weight, estimate_variable_latency,
+    is_tex_read, side_effect_type, DepGraph, EdgeLabel, FutureReadyInstr,
+    ReadyInstr, SideEffect, TEX_WAIT_CYCLES,
 };
+use compiler::cfg::CFG;
 use rustc_hash::FxHashMap;
 use std::cmp::Reverse;
 use std::cmp::{max, min};
@@ -668,12 +670,6 @@ struct ScheduleUnitGraph {
     init_ready_list: Vec<usize>,
 }
 
-/// How long a texture read may keep a warp waiting on a GPU that is busy.
-/// What estimate_variable_latency() says is a fraction of it, which does for
-/// putting instructions in an order, but not for telling what two finished
-/// orders cost.
-const TEX_WAIT_CYCLES: u32 = 300;
-
 /// The cycle in which a warp with the core to itself issues the last of a
 /// block's instructions, with them in the given order. The edges of `g` go
 /// from an instruction to those it has to wait for.
@@ -687,15 +683,11 @@ fn estimate_cycles(
     let mut last = 0;
     for i in order {
         for edge in &g.nodes[i].outgoing_edges {
-            let latency = match instrs[edge.head_idx].op {
-                // An edge without latency only keeps the two in order
-                Op::Tex(_) | Op::Tld(_) | Op::Tld4(_) | Op::Txd(_)
-                    if edge.label.latency > 0 =>
-                {
-                    max(edge.label.latency, TEX_WAIT_CYCLES)
-                }
-                _ => edge.label.latency,
-            };
+            let mut latency = edge.label.latency;
+            // An edge without latency only keeps the two in order
+            if latency > 0 && is_tex_read(&instrs[edge.head_idx].op) {
+                latency = max(latency, TEX_WAIT_CYCLES);
+            }
             cycle = max(cycle, issued[edge.head_idx] + latency);
         }
         issued[i] = cycle;
@@ -703,6 +695,56 @@ fn estimate_cycles(
         cycle += 1;
     }
     last
+}
+
+/// How long a block of instructions takes
+struct BlockCost {
+    /// The cycles of a scheduler that its instructions take, or its textures
+    /// if there are more of them than the texture units keep up with
+    busy: u32,
+
+    /// The cycles from its first instruction to the last, for a warp that has
+    /// the core to itself, in the order that was found
+    alone: u32,
+
+    /// The same in the order that the program has them in
+    alone_original: u32,
+
+    /// How many registers it takes to keep them in that order
+    original_gprs: i32,
+}
+
+impl BlockCost {
+    /// The cycles of a scheduler that each of the warps that share it takes.
+    /// While one of them waits there are the others' instructions to issue.
+    fn per_warp(&self, alone: u32, warps_per_sched: u32) -> u32 {
+        max(self.busy, alone / warps_per_sched)
+    }
+
+    /// If it's better off with the program's own order. Differences that are
+    /// smaller than a wait are left to the heuristics.
+    fn wants_original(&self, warps_per_sched: u32, gpr_limit: i32) -> bool {
+        self.original_gprs <= gpr_limit
+            && self.alone_original + TEX_WAIT_CYCLES <= self.alone
+            && self.per_warp(self.alone_original, warps_per_sched)
+                < self.per_warp(self.alone, warps_per_sched)
+    }
+
+    fn best(&self, warps_per_sched: u32, gpr_limit: i32) -> u32 {
+        if self.wants_original(warps_per_sched, gpr_limit) {
+            self.per_warp(self.alone_original, warps_per_sched)
+        } else {
+            self.per_warp(self.alone, warps_per_sched)
+        }
+    }
+}
+
+fn warps_per_sched(sm: &ShaderModelInfo, gprs: i32) -> u32 {
+    const SCHEDS_PER_SM: u32 = 4;
+    max(
+        max_warps_per_sm(sm, gprs.try_into().unwrap()) / SCHEDS_PER_SM,
+        1,
+    )
 }
 
 impl ScheduleUnitGraph {
@@ -769,41 +811,32 @@ impl ScheduleUnit {
         }
     }
 
-    /// Goes back to the instructions' own order where that waits less.
-    ///
-    /// Under register pressure the heuristics finish with one texture before
-    /// they ask for the next, and the warp waits for each of them in turn. A
-    /// program that asks for all of them first waits once. Its order is kept
-    /// if it saves one of those waits at least, fits in the registers the
-    /// whole shader gets in any case, and the warps that share a scheduler
-    /// are too few to fill the time with each other's instructions.
-    fn keep_original_order_if_shorter(
-        &mut self,
-        sm: &ShaderModelInfo,
-        gpr_limit: i32,
-    ) {
-        let (Some(order), Some(graph)) = (&self.new_order, &self.graph) else {
-            return;
-        };
-        if self.peak_gpr_count > gpr_limit {
-            return;
-        }
+    fn cost(&self) -> Option<BlockCost> {
+        // A texture unit does one quad in a cycle, and it's shared by two
+        // schedulers
+        const CYCLES_PER_TEX: u32 = 16;
 
-        let g = &graph.g;
-        let new = estimate_cycles(&self.instrs, g, order.order.iter().copied());
-        let old = estimate_cycles(&self.instrs, g, 0..self.instrs.len());
-
-        const SCHEDULERS_PER_SM: u32 = 4;
-        let warps = max_warps_per_sm(sm, gpr_limit.try_into().unwrap());
-        let warps = max(warps / SCHEDULERS_PER_SM, 1);
+        let g = &self.graph.as_ref()?.g;
         let num_instrs: u32 = self.instrs.len().try_into().unwrap();
-        let cycles_per_warp = |alone: u32| max(num_instrs, alone / warps);
+        let num_tex = self.instrs.iter().filter(|i| is_tex_read(&i.op)).count();
+        let num_tex: u32 = num_tex.try_into().unwrap();
 
-        if old + TEX_WAIT_CYCLES <= new
-            && cycles_per_warp(old) < cycles_per_warp(new)
-        {
-            self.new_order = None;
-        }
+        let original = 0..self.instrs.len();
+        let alone_original = estimate_cycles(&self.instrs, g, original);
+        let alone = match &self.new_order {
+            Some(new_order) => {
+                let order = new_order.order.iter().copied();
+                estimate_cycles(&self.instrs, g, order)
+            }
+            None => alone_original,
+        };
+
+        Some(BlockCost {
+            busy: max(num_instrs, num_tex * CYCLES_PER_TEX),
+            alone,
+            alone_original,
+            original_gprs: self.peak_gpr_count,
+        })
     }
 
     fn finish_block(&mut self, live_out: &LiveSet) {
@@ -892,6 +925,65 @@ fn get_schedule_types(
         out.push(ScheduleType::Spill);
     }
     return out;
+}
+
+/// Goes back to the program's own order where that waits less for textures.
+/// Returns the new limit of registers.
+///
+/// Under register pressure the heuristics finish with one texture before they
+/// ask for the next, and the warp waits for each of them in turn. A program
+/// that asks for all of them first waits once. If it takes more registers to
+/// keep it that way than the shader has got, fewer warps run at a time, which
+/// has to be made up for by shorter waits.
+fn keep_original_orders(
+    sm: &ShaderModelInfo,
+    max_gprs: i32,
+    reserved_gprs: i32,
+    gpr_limit: i32,
+    blocks: &CFG<BasicBlock>,
+    units: &mut [ScheduleUnit],
+) -> i32 {
+    let costs: Vec<_> = units.iter().map(|u| u.cost()).collect();
+    let cost_at = |gpr_limit: i32| -> u64 {
+        let warps = warps_per_sched(sm, gpr_limit + reserved_gprs);
+        costs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| Some((i, c.as_ref()?)))
+            .map(|(i, c)| {
+                estimate_block_weight(blocks, i)
+                    .saturating_mul(c.best(warps, gpr_limit).into())
+            })
+            .fold(0, u64::saturating_add)
+    };
+
+    // More registers have to save an eighth at least, as the model is a rough
+    // one.
+    let mut best = (cost_at(gpr_limit).saturating_mul(7) / 8, gpr_limit);
+    let mut limits: Vec<_> = units
+        .iter()
+        .map(|u| u.peak_gpr_count)
+        .filter(|gprs| *gprs > gpr_limit && *gprs <= max_gprs)
+        .map(|g| next_occupancy_cliff_with_reserved(sm, g, reserved_gprs))
+        .map(|limit| min(limit, max_gprs))
+        .collect();
+    limits.sort();
+    limits.dedup();
+    for limit in limits {
+        let cost = cost_at(limit);
+        if cost < best.0 {
+            best = (cost, limit);
+        }
+    }
+
+    let (_, gpr_limit) = best;
+    let warps = warps_per_sched(sm, gpr_limit + reserved_gprs);
+    for (unit, cost) in units.iter_mut().zip(costs) {
+        if cost.is_some_and(|c| c.wants_original(warps, gpr_limit)) {
+            unit.new_order = None;
+        }
+    }
+    gpr_limit
 }
 
 impl Function {
@@ -1052,25 +1144,33 @@ impl Function {
             }
         }
 
-        // Third pass: Apply the generated schedules
-        let schedule_type = schedule_types.into_iter().last().unwrap();
-
-        for (mut u, block) in
-            schedule_units.into_iter().zip(self.blocks.iter_mut())
-        {
-            // If the global register limit has increased, then we can schedule
-            // again with the new parameters
+        // If the global register limit has increased, then we can schedule
+        // again with the new parameters
+        let mut schedule_type = schedule_types.into_iter().last().unwrap();
+        for u in schedule_units.iter_mut() {
             if !u.instrs.is_empty()
                 && u.last_tried_schedule_type != Some(schedule_type)
             {
-                let thresholds = schedule_type.thresholds(max_regs, &u);
+                let thresholds = schedule_type.thresholds(max_regs, u);
                 u.schedule(sm, max_regs, schedule_type, thresholds);
             }
+        }
 
-            if let ScheduleType::RegLimit(gpr_limit) = schedule_type {
-                u.keep_original_order_if_shorter(sm, gpr_limit.into());
-            }
+        if let ScheduleType::RegLimit(gpr_limit) = &mut schedule_type {
+            let new_limit = keep_original_orders(
+                sm,
+                max_regs[RegFile::GPR] - SW_RESERVED_GPRS,
+                reserved_gprs,
+                (*gpr_limit).into(),
+                &self.blocks,
+                &mut schedule_units,
+            );
+            *gpr_limit = new_limit.try_into().unwrap();
+        }
 
+        // Third pass: Apply the generated schedules
+        for (u, block) in schedule_units.into_iter().zip(self.blocks.iter_mut())
+        {
             block.instrs = u.to_instrs();
         }
 
