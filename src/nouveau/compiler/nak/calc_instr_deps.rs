@@ -3,12 +3,16 @@
 
 use crate::api::{GetDebugFlags, DEBUG};
 use crate::ir::*;
-use crate::opt_instr_sched_common::estimate_block_weight;
+use crate::opt_instr_sched_common::{
+    estimate_block_weight, estimate_variable_latency, is_tex_read,
+    TEX_WAIT_CYCLES,
+};
 use crate::reg_tracker::{RegRefIterable, RegTracker, SparseRegTracker};
 
 use compiler::dataflow::{BackwardDataflow, ForwardDataflow};
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::cmp::max;
+use std::cell::LazyCell;
+use std::cmp::{max, min};
 use std::hash::Hash;
 use std::ops::Range;
 use std::slice;
@@ -257,52 +261,192 @@ impl DepGraph {
     }
 }
 
-struct BarAlloc {
-    num_bars: u8,
-    bar_dep: [usize; 6],
+/// How many instructions that are under way a barrier can count.
+///
+/// A barrier is a counter: an instruction that signals it adds one when it's
+/// issued and takes that away when it's done, and a wait lasts until there's
+/// zero.  Any number of instructions can signal the same barrier, up to what
+/// the counter holds, and whoever waits for it waits for all of them.  See
+/// ["Analyzing Modern NVIDIA GPU cores"](https://arxiv.org/pdf/2503.20481),
+/// section 4.  Maxwell does it as well: codegen has always put everything it
+/// had no barrier left for on the last one, and NVIDIA's own compiler has 20
+/// loads and more on one.
+const MAX_SIGNALS_PER_BAR: usize = 63;
+
+/// When the instructions which signal a dependency are done, and when that is
+/// needed, for a warp that has the GPU to itself and never runs out of
+/// barriers.  Only good for comparing one with another.
+struct DepTimes {
+    /// The cycle in which each dependency is signaled
+    done: Vec<u32>,
+    /// The latest cycle for the first instruction that waits for it if the
+    /// program isn't to take longer
+    needed: Vec<u32>,
 }
 
-impl BarAlloc {
-    pub fn new() -> BarAlloc {
-        BarAlloc {
-            num_bars: 6,
-            bar_dep: [usize::MAX; 6],
-        }
-    }
+impl DepTimes {
+    /// Cycles from an instruction to the next if there's nothing to wait for
+    const ISSUE: u32 = 2;
+    /// Cycles from the end of one texture read to the end of the next
+    const TEX_STEP: u32 = 8;
+    /// How long it takes until an instruction has read its sources
+    const READ: u32 = 16;
 
-    pub fn bar_is_free(&self, bar: u8) -> bool {
-        debug_assert!(bar < self.num_bars);
-        self.bar_dep[usize::from(bar)] == usize::MAX
-    }
+    fn estimate(f: &Function, sm: &ShaderModelInfo, deps: &DepGraph) -> Self {
+        let num_deps = deps.deps.len();
+        let mut done = vec![0_u32; num_deps];
+        let mut block_start = Vec::with_capacity(f.blocks.len());
+        let mut issued = Vec::new();
+        let mut cycle = 0;
+        let mut tex_done = 0;
+        for (bi, b) in f.blocks.iter().enumerate() {
+            block_start.push(issued.len());
+            for (ip, instr) in b.instrs.iter().enumerate() {
+                for dep in deps.get_instr_waits(bi, ip) {
+                    cycle = max(cycle, done[*dep]);
+                }
+                issued.push(cycle);
 
-    pub fn set_bar_dep(&mut self, bar: u8, dep: usize) {
-        debug_assert!(self.bar_is_free(bar));
-        self.bar_dep[usize::from(bar)] = dep;
-    }
-
-    pub fn free_bar(&mut self, bar: u8) {
-        debug_assert!(!self.bar_is_free(bar));
-        self.bar_dep[usize::from(bar)] = usize::MAX;
-    }
-
-    pub fn try_find_free_bar(&self) -> Option<u8> {
-        (0..self.num_bars).find(|&bar| self.bar_is_free(bar))
-    }
-
-    pub fn free_some_bar(&mut self) -> u8 {
-        // Get the oldest by looking for the one with the smallest dep
-        let mut bar = 0;
-        for b in 1..self.num_bars {
-            if self.bar_dep[usize::from(b)] < self.bar_dep[usize::from(bar)] {
-                bar = b;
+                if sm.op_needs_scoreboard(&instr.op) {
+                    let (rd, wr) = deps.get_instr_deps(bi, ip);
+                    done[rd] = cycle + Self::READ;
+                    done[wr] = if is_tex_read(&instr.op) {
+                        tex_done = max(
+                            tex_done + Self::TEX_STEP,
+                            cycle + TEX_WAIT_CYCLES,
+                        );
+                        tex_done
+                    } else {
+                        cycle + estimate_variable_latency(sm, &instr.op)
+                    };
+                }
+                cycle += Self::ISSUE;
             }
         }
-        self.free_bar(bar);
-        bar
+
+        // The same from the end, for how much later it could be.  Nothing is
+        // under way after a branch, so a program is as long as the pieces
+        // between them.
+        let mut needed = vec![u32::MAX; num_deps];
+        let mut latest = issued;
+        let mut next = None;
+        for (bi, b) in f.blocks.iter().enumerate().rev() {
+            for (ip, instr) in b.instrs.iter().enumerate().rev() {
+                let i = block_start[bi] + ip;
+                let issued = latest[i];
+                let mut cycle = match next {
+                    Some(next) if !instr.is_branch() => next - Self::ISSUE,
+                    _ => issued,
+                };
+                if sm.op_needs_scoreboard(&instr.op) {
+                    let (rd, wr) = deps.get_instr_deps(bi, ip);
+                    for dep in [rd, wr] {
+                        if let Some((wbi, wip)) = deps.deps[dep].first_wait {
+                            needed[dep] = latest[block_start[wbi] + wip];
+                            let latency = done[dep] - issued;
+                            cycle = min(cycle, needed[dep] - latency);
+                        }
+                    }
+                }
+                latest[i] = cycle;
+                next = Some(cycle);
+            }
+        }
+
+        DepTimes { done, needed }
     }
 
-    pub fn get_bar_for_dep(&self, dep: usize) -> Option<u8> {
-        (0..self.num_bars).find(|&bar| self.bar_dep[usize::from(bar)] == dep)
+    /// How many cycles a program loses if all these dependencies are waited
+    /// for when the first of them is needed.  Less than none if there's time
+    /// to spare.
+    fn cycles_lost<'a>(&self, deps: impl Iterator<Item = &'a usize>) -> i64 {
+        let mut done = 0;
+        let mut needed = u32::MAX;
+        for dep in deps {
+            done = max(done, self.done[*dep]);
+            needed = min(needed, self.needed[*dep]);
+        }
+        i64::from(done) - i64::from(needed)
+    }
+}
+
+/// Finds out which dependencies share a barrier
+///
+/// This hands out groups and not barriers because two groups can still become
+/// one after others have come and gone: the barrier that one of them would
+/// have had by then may have been used by someone else in the meantime.
+/// There are never more groups at a time than there are barriers.
+struct BarGroups {
+    num_bars: usize,
+    /// The dependencies of every group, oldest first
+    groups: Vec<Vec<usize>>,
+    dep_group: Vec<Option<usize>>,
+    /// Those that are still to be waited for
+    active: Vec<usize>,
+}
+
+impl BarGroups {
+    fn new(num_deps: usize) -> Self {
+        Self {
+            num_bars: 6,
+            groups: Vec::new(),
+            dep_group: vec![None; num_deps],
+            active: Vec::new(),
+        }
+    }
+
+    /// Waits for a dependency and with that for everyone in its group.
+    /// Returns the group if no one has waited for it before.
+    fn wait(&mut self, dep: usize) -> Option<usize> {
+        let group = self.dep_group[dep]?;
+        let i = self.active.iter().position(|g| *g == group)?;
+        self.active.remove(i);
+        Some(group)
+    }
+
+    /// Adds a dependency.  If this makes one group too many, the two become
+    /// one which cost the program the least time that way.  Returns a group
+    /// that has to be waited for if they are all full, but never the one that
+    /// `rd_dep` is in, which is signaled by the same instruction.
+    fn signal(
+        &mut self,
+        dep: usize,
+        rd_dep: usize,
+        times: &DepTimes,
+    ) -> Option<usize> {
+        self.dep_group[dep] = Some(self.groups.len());
+        self.active.push(self.groups.len());
+        self.groups.push(vec![dep]);
+        if self.active.len() <= self.num_bars {
+            return None;
+        }
+
+        let mut best = None;
+        for (i, a) in self.active.iter().enumerate() {
+            for b in &self.active[(i + 1)..] {
+                let (a_deps, b_deps) = (&self.groups[*a], &self.groups[*b]);
+                if a_deps.len() + b_deps.len() > MAX_SIGNALS_PER_BAR {
+                    continue;
+                }
+                let lost = times.cycles_lost(a_deps.iter().chain(b_deps));
+                if best.is_none_or(|(least, _, _)| lost < least) {
+                    best = Some((lost, *a, *b));
+                }
+            }
+        }
+
+        let Some((_, a, b)) = best else {
+            let own = self.dep_group[rd_dep];
+            let i = self.active.iter().position(|g| Some(*g) != own);
+            return Some(self.active.remove(i.unwrap()));
+        };
+        for dep in &self.groups[b] {
+            self.dep_group[*dep] = Some(a);
+        }
+        let mut b_deps = std::mem::take(&mut self.groups[b]);
+        self.groups[a].append(&mut b_deps);
+        self.active.retain(|g| *g != b);
+        None
     }
 }
 
@@ -700,18 +844,44 @@ fn assign_barriers(f: &mut Function, sm: &ShaderModelInfo) {
         }
     }
 
-    let mut bars = BarAlloc::new();
-
-    for (bi, b) in f.blocks.iter_mut().enumerate() {
-        for (ip, instr) in b.instrs.iter_mut().enumerate() {
-            let mut wait_mask = 0_u8;
+    // Who signals and waits for the same barrier.  How long everything takes
+    // only matters once there are more dependencies than barriers.
+    let times = LazyCell::new(|| DepTimes::estimate(f, sm, &deps));
+    let mut groups = BarGroups::new(deps.deps.len());
+    let mut instr_groups = FxHashMap::<_, Vec<usize>>::default();
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for (ip, instr) in b.instrs.iter().enumerate() {
+            let mut waits = Vec::new();
             for dep in deps.get_instr_waits(bi, ip) {
-                if let Some(bar) = bars.get_bar_for_dep(*dep) {
-                    wait_mask |= 1 << bar;
-                    bars.free_bar(bar);
+                waits.extend(groups.wait(*dep));
+            }
+
+            if sm.op_needs_scoreboard(&instr.op) {
+                let (rd_dep, wr_dep) = deps.get_instr_deps(bi, ip);
+                for dep in [rd_dep, wr_dep] {
+                    if deps.dep_is_waited_after(dep, bi, ip) {
+                        waits.extend(groups.signal(dep, rd_dep, &times));
+                    }
                 }
             }
-            instr.deps.add_wt_bar_mask(wait_mask);
+
+            if !waits.is_empty() {
+                instr_groups.insert((bi, ip), waits);
+            }
+        }
+    }
+
+    // Now that the groups are final, give each of them a barrier from the
+    // first signal to the wait.
+    let mut group_bar = vec![None; groups.groups.len()];
+    let mut free_bars = 0x3f_u8;
+    for (bi, b) in f.blocks.iter_mut().enumerate() {
+        for (ip, instr) in b.instrs.iter_mut().enumerate() {
+            for group in instr_groups.remove(&(bi, ip)).unwrap_or_default() {
+                let bar: u8 = group_bar[group].unwrap();
+                instr.deps.add_wt_bar(bar);
+                free_bars |= 1 << bar;
+            }
 
             if instr.needs_yield() {
                 instr.deps.set_yield(true);
@@ -722,24 +892,102 @@ fn assign_barriers(f: &mut Function, sm: &ShaderModelInfo) {
             }
 
             let (rd_dep, wr_dep) = deps.get_instr_deps(bi, ip);
-            if deps.dep_is_waited_after(rd_dep, bi, ip) {
-                let rd_bar = bars.try_find_free_bar().unwrap_or_else(|| {
-                    let bar = bars.free_some_bar();
-                    instr.deps.add_wt_bar(bar);
+            let mut dep_bar = |dep: usize| {
+                let group = groups.dep_group[dep]?;
+                let bar = group_bar[group].get_or_insert_with(|| {
+                    let bar: u8 =
+                        free_bars.trailing_zeros().try_into().unwrap();
+                    debug_assert!(bar < 6);
+                    free_bars &= !(1 << bar);
                     bar
                 });
-                bars.set_bar_dep(rd_bar, rd_dep);
+                Some(*bar)
+            };
+            let rd_bar = dep_bar(rd_dep);
+            let wr_bar = dep_bar(wr_dep);
+            // What it writes comes after what it reads, so one signal does if
+            // both are on the same barrier.
+            if let Some(rd_bar) = rd_bar.filter(|_| rd_bar != wr_bar) {
                 instr.deps.set_rd_bar(rd_bar);
             }
-            if deps.dep_is_waited_after(wr_dep, bi, ip) {
-                let wr_bar = bars.try_find_free_bar().unwrap_or_else(|| {
-                    let bar = bars.free_some_bar();
-                    instr.deps.add_wt_bar(bar);
-                    bar
-                });
-                bars.set_bar_dep(wr_bar, wr_dep);
+            if let Some(wr_bar) = wr_bar {
                 instr.deps.set_wr_bar(wr_bar);
             }
+        }
+    }
+
+    if cfg!(debug_assertions) {
+        check_barriers(f, sm);
+    }
+}
+
+/// Goes through the program like the hardware does and panics if an
+/// instruction is issued while one before it hasn't yet read or written a
+/// register that it touches, or if anything is under way at a branch.
+fn check_barriers(f: &Function, sm: &ShaderModelInfo) {
+    /// A barrier and how often it had been waited for when it was signaled
+    type Signal = Option<(u8, u32)>;
+
+    /// What an instruction signals for its sources and for its destinations
+    #[derive(Clone)]
+    struct Use {
+        num: usize,
+        rd: Signal,
+        wr: Signal,
+    }
+
+    let mut num_waits = [0_u32; 6];
+    let mut num_signals = [0_usize; 6];
+    let mut uses = RegTracker::new_with(&|| RegUse::None);
+    let instrs = f.blocks.iter().flat_map(|b| &b.instrs);
+    for (num, instr) in instrs.enumerate() {
+        for bar in 0..6 {
+            if instr.deps.wt_bar_mask & (1 << bar) != 0 {
+                num_waits[bar] += 1;
+                num_signals[bar] = 0;
+            }
+        }
+
+        let over = |signal: Signal| {
+            signal.is_some_and(|(bar, n)| n < num_waits[usize::from(bar)])
+        };
+        let check = |u: RegUse<Use>| {
+            let ok = match u {
+                RegUse::None => true,
+                RegUse::Write(u) => over(u.wr),
+                // Whoever has written its results has read its sources
+                RegUse::Reads(reads) => reads
+                    .into_iter()
+                    .all(|u| u.num == num || over(u.rd) || over(u.wr)),
+            };
+            assert!(ok, "Instruction {num} has to wait: {instr}");
+        };
+
+        uses.for_each_instr_pred_mut(instr, |u| check(u.clear_write()));
+        if sm.op_needs_scoreboard(&instr.op) {
+            let signal = |bar: Option<u8>| {
+                bar.map(|bar| (bar, num_waits[usize::from(bar)]))
+            };
+            let rd = signal(instr.deps.rd_bar());
+            let wr = signal(instr.deps.wr_bar());
+            let u = Use { num, rd, wr };
+            uses.for_each_instr_src_mut(instr, |_, reg| {
+                check(reg.add_read(u.clone()));
+            });
+            uses.for_each_instr_dst_mut(instr, |_, reg| {
+                check(reg.set_write(u.clone()));
+            });
+            for (bar, _) in [rd, wr].into_iter().flatten() {
+                num_signals[usize::from(bar)] += 1;
+            }
+            assert!(num_signals.iter().all(|n| *n <= MAX_SIGNALS_PER_BAR));
+        } else {
+            uses.for_each_instr_src_mut(instr, |_, u| check(u.clear_write()));
+            uses.for_each_instr_dst_mut(instr, |_, u| check(u.clear()));
+        }
+
+        if instr.is_branch() {
+            assert!(num_signals == [0; 6], "{instr} has to wait");
         }
     }
 }
@@ -1124,6 +1372,8 @@ impl Shader<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use compiler::cfg::CFGBuilder;
+    use rustc_hash::FxBuildHasher;
 
     fn reg_gpr(range: Range<usize>) -> RegRef {
         RegRef::new(
@@ -1197,5 +1447,169 @@ mod tests {
             sim.push(reg_gpr(65..66)),
             Some(OpTexDepBar::MAX_TEXTURES_LEFT)
         );
+    }
+
+    fn function(instrs: Vec<Instr>) -> Function {
+        let mut label_alloc = LabelAllocator::new();
+        let mut cfg = CFGBuilder::<_, _, FxBuildHasher>::new();
+        cfg.add_node(
+            0,
+            BasicBlock {
+                label: label_alloc.alloc(),
+                uniform: true,
+                instrs,
+            },
+        );
+        Function {
+            ssa_alloc: SSAValueAllocator::new(),
+            phi_alloc: PhiAllocator::new(),
+            blocks: cfg.as_cfg(true),
+        }
+    }
+
+    fn gpr(idx: u32, comps: u8) -> RegRef {
+        RegRef::new(RegFile::GPR, idx, comps)
+    }
+
+    fn tex(dst: u32, comps: u8, coord: u32) -> Instr {
+        Instr::new(OpTex {
+            dsts: [gpr(dst, comps).into(), Dst::None],
+            fault: Dst::None,
+            tex: TexRef::Bound(0),
+            srcs: [gpr(coord, 2).into(), Src::ZERO],
+            dim: TexDim::_2D,
+            lod_mode: TexLodMode::Zero,
+            deriv_mode: TexDerivMode::Auto,
+            z_cmpr: false,
+            offset_mode: TexOffsetMode::None,
+            mem_eviction_priority: MemEvictionPriority::First,
+            nodep: false,
+            channel_mask: ChannelMask::for_comps(comps),
+            scalar: false,
+        })
+    }
+
+    fn rcp(dst: Dst, src: u32) -> Instr {
+        Instr::new(OpMuFu {
+            dst,
+            op: MuFuOp::Rcp,
+            src: gpr(src, 1).into(),
+            op_type: FloatType::F32,
+        })
+    }
+
+    fn fadd(dst: u32, a: u32, b: u32) -> Instr {
+        Instr::new(OpFAdd {
+            dst: gpr(dst, 1).into(),
+            srcs: [gpr(a, 1).into(), gpr(b, 1).into()],
+            saturate: false,
+            rnd_mode: FRndMode::NearestEven,
+            ftz: false,
+        })
+    }
+
+    fn assign(mut instrs: Vec<Instr>) -> Vec<Instr> {
+        instrs.push(Instr::new(OpExit {}));
+        let sm = ShaderModelInfo::new(50, 0);
+        let mut f = function(instrs);
+        assign_barriers(&mut f, &sm);
+        check_barriers(&f, &sm);
+        std::mem::take(&mut f.blocks[0].instrs)
+    }
+
+    #[test]
+    fn test_share_barriers() {
+        // 20 textures, all asked for before the first is used
+        let mut instrs: Vec<_> = (0..20).map(|i| tex(4 + i, 1, 0)).collect();
+        instrs.extend((0..20).map(|i| fadd(2, 2, 4 + i)));
+        // One that's done long before them and needed for the last of them
+        instrs.insert(18, rcp(gpr(30, 1).into(), 1));
+        instrs.insert(19, fadd(0, 30, 30));
+        let instrs = assign(instrs);
+
+        // Nobody waits before the first use, but for the reciprocal and for
+        // those who still read the coordinates it is to replace. That is
+        // never a barrier that has to do with what a texture returns.
+        let mut results = 0_u8;
+        for instr in &instrs[..18] {
+            assert_eq!(instr.deps.wt_bar_mask, 0);
+            results |= 1 << instr.deps.wr_bar().unwrap();
+        }
+        let bar = instrs[18].deps.wr_bar().unwrap();
+        assert_ne!(instrs[19].deps.wt_bar_mask & (1 << bar), 0);
+        assert_eq!(instrs[19].deps.wt_bar_mask & results, 0);
+
+        // The first use waits for the first texture, not for the last
+        let first = instrs[0].deps.wr_bar().unwrap();
+        let last = instrs[21].deps.wr_bar().unwrap();
+        assert_eq!(instrs[22].deps.wt_bar_mask, 1 << first);
+        assert_ne!(first, last);
+    }
+
+    #[test]
+    fn test_full_barriers() {
+        // More than what fits on six barriers
+        let mut instrs: Vec<_> = (0..500).map(|_| rcp(Dst::None, 0)).collect();
+        instrs.push(fadd(0, 1, 1));
+        let instrs = assign(instrs);
+        let num_waits: u32 =
+            instrs.iter().map(|i| i.deps.wt_bar_mask.count_ones()).sum();
+        assert_eq!(num_waits, 500_u32.div_ceil(63));
+
+        // The same with two for each instruction: everyone's source is
+        // replaced after, and everyone's result is used
+        let mut instrs: Vec<_> =
+            (0..240).map(|i| rcp(gpr(4 + i, 1).into(), 0)).collect();
+        instrs.push(fadd(0, 1, 1));
+        instrs.extend((0..240).map(|i| fadd(1, 1, 4 + i)));
+        assign(instrs);
+    }
+
+    #[test]
+    fn test_full_barriers_of_one_instr() {
+        // Six barriers, and only the oldest has room for one more
+        let mut groups = BarGroups::new(400);
+        for (group, len) in [62, 63, 63, 63, 63, 63].into_iter().enumerate() {
+            let deps: Vec<_> = (0..len).map(|i| group * 63 + i).collect();
+            for dep in &deps {
+                groups.dep_group[*dep] = Some(group);
+            }
+            groups.groups.push(deps);
+            groups.active.push(group);
+        }
+        let times = DepTimes {
+            done: vec![0; 400],
+            needed: vec![0; 400],
+        };
+
+        // The instruction can't wait for what it is about to signal itself
+        let (rd_dep, wr_dep) = (390, 391);
+        assert_eq!(groups.signal(rd_dep, rd_dep, &times), None);
+        assert_eq!(groups.dep_group[rd_dep], Some(0));
+        assert_eq!(groups.signal(wr_dep, rd_dep, &times), Some(1));
+        assert_eq!(groups.active.len(), 6);
+    }
+
+    #[test]
+    fn test_random_barriers() {
+        let mut seed = 1_u32;
+        let mut rand = |n: u32| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 16) % n
+        };
+        for i in 0..300 {
+            let num_regs = 8 + i / 2;
+            let num_kinds = 3 + i % 4;
+            let instrs = (0..400).map(|_| match rand(num_kinds) {
+                0 => rcp(gpr(rand(num_regs), 1).into(), rand(num_regs)),
+                1 => tex(
+                    rand(num_regs / 4) * 4,
+                    1 + rand(4) as u8,
+                    rand(num_regs / 2) * 2,
+                ),
+                _ => fadd(rand(num_regs), rand(num_regs), rand(num_regs)),
+            });
+            assign(instrs.collect());
+        }
     }
 }
