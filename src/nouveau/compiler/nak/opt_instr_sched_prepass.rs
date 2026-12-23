@@ -668,6 +668,43 @@ struct ScheduleUnitGraph {
     init_ready_list: Vec<usize>,
 }
 
+/// How long a texture read may keep a warp waiting on a GPU that is busy.
+/// What estimate_variable_latency() says is a fraction of it, which does for
+/// putting instructions in an order, but not for telling what two finished
+/// orders cost.
+const TEX_WAIT_CYCLES: u32 = 300;
+
+/// The cycle in which a warp with the core to itself issues the last of a
+/// block's instructions, with them in the given order. The edges of `g` go
+/// from an instruction to those it has to wait for.
+fn estimate_cycles(
+    instrs: &[Instr],
+    g: &DepGraph,
+    order: impl Iterator<Item = usize>,
+) -> u32 {
+    let mut issued = vec![0_u32; instrs.len()];
+    let mut cycle = 0;
+    let mut last = 0;
+    for i in order {
+        for edge in &g.nodes[i].outgoing_edges {
+            let latency = match instrs[edge.head_idx].op {
+                // An edge without latency only keeps the two in order
+                Op::Tex(_) | Op::Tld(_) | Op::Tld4(_) | Op::Txd(_)
+                    if edge.label.latency > 0 =>
+                {
+                    max(edge.label.latency, TEX_WAIT_CYCLES)
+                }
+                _ => edge.label.latency,
+            };
+            cycle = max(cycle, issued[edge.head_idx] + latency);
+        }
+        issued[i] = cycle;
+        last = cycle;
+        cycle += 1;
+    }
+    last
+}
+
 impl ScheduleUnitGraph {
     fn new(sm: &ShaderModelInfo, instrs: &[Instr]) -> Self {
         let mut g = generate_dep_graph(sm, instrs);
@@ -729,6 +766,43 @@ impl ScheduleUnit {
 
         if let Some(x) = new_order {
             self.new_order = Some(x);
+        }
+    }
+
+    /// Goes back to the instructions' own order where that waits less.
+    ///
+    /// Under register pressure the heuristics finish with one texture before
+    /// they ask for the next, and the warp waits for each of them in turn. A
+    /// program that asks for all of them first waits once. Its order is kept
+    /// if it saves one of those waits at least, fits in the registers the
+    /// whole shader gets in any case, and the warps that share a scheduler
+    /// are too few to fill the time with each other's instructions.
+    fn keep_original_order_if_shorter(
+        &mut self,
+        sm: &ShaderModelInfo,
+        gpr_limit: i32,
+    ) {
+        let (Some(order), Some(graph)) = (&self.new_order, &self.graph) else {
+            return;
+        };
+        if self.peak_gpr_count > gpr_limit {
+            return;
+        }
+
+        let g = &graph.g;
+        let new = estimate_cycles(&self.instrs, g, order.order.iter().copied());
+        let old = estimate_cycles(&self.instrs, g, 0..self.instrs.len());
+
+        const SCHEDULERS_PER_SM: u32 = 4;
+        let warps = max_warps_per_sm(sm, gpr_limit.try_into().unwrap());
+        let warps = max(warps / SCHEDULERS_PER_SM, 1);
+        let num_instrs: u32 = self.instrs.len().try_into().unwrap();
+        let cycles_per_warp = |alone: u32| max(num_instrs, alone / warps);
+
+        if old + TEX_WAIT_CYCLES <= new
+            && cycles_per_warp(old) < cycles_per_warp(new)
+        {
+            self.new_order = None;
         }
     }
 
@@ -991,6 +1065,10 @@ impl Function {
             {
                 let thresholds = schedule_type.thresholds(max_regs, &u);
                 u.schedule(sm, max_regs, schedule_type, thresholds);
+            }
+
+            if let ScheduleType::RegLimit(gpr_limit) = schedule_type {
+                u.keep_original_order_if_shorter(sm, gpr_limit.into());
             }
 
             block.instrs = u.to_instrs();
