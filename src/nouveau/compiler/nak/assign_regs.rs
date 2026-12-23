@@ -4,6 +4,7 @@
 use crate::api::{GetDebugFlags, DEBUG};
 use crate::ir::*;
 use crate::liveness::{BlockLiveness, Liveness, SimpleLiveness};
+use crate::opt_instr_sched_common::is_tex_read;
 use crate::union_find::UnionFind;
 
 use compiler::bitset::BitSet;
@@ -262,6 +263,11 @@ struct RegAllocator {
     num_regs: u32,
     used: BitSet,
     pinned: BitSet,
+
+    /// Registers that a read of a texture or of memory has yet to write to.
+    /// Whatever touches one of them first waits for that.
+    pending: BitSet,
+
     reg_ssa: Vec<Option<SSAValue>>,
     ssa_reg: FxHashMap<SSAValue, u32>,
 }
@@ -273,6 +279,7 @@ impl RegAllocator {
             num_regs: num_regs,
             used: Default::default(),
             pinned: Default::default(),
+            pending: Default::default(),
             reg_ssa: Vec::new(),
             ssa_reg: Default::default(),
         }
@@ -332,6 +339,7 @@ impl RegAllocator {
         assert!(self.reg_ssa[reg_usize] == Some(ssa));
         self.used.remove(reg_usize);
         self.pinned.remove(reg_usize);
+        self.pending.remove(reg_usize);
         reg
     }
 
@@ -355,13 +363,58 @@ impl RegAllocator {
         self.pinned.insert(reg.try_into().unwrap());
     }
 
-    fn reg_range_is_unset(set: &BitSet, reg: u32, comps: u8) -> bool {
-        for c in 0..u32::from(comps) {
-            if set.contains((reg + c).try_into().unwrap()) {
-                return false;
+    /// Updates which registers are pending, for an instruction that has got its
+    /// registers
+    fn update_pending(&mut self, instr: &Instr) {
+        for src in instr.srcs() {
+            if let SrcRef::Reg(reg) = src.src_ref {
+                if reg.file() == self.file {
+                    for r in reg.idx_range() {
+                        self.pending.remove(r.try_into().unwrap());
+                    }
+                }
             }
         }
-        true
+
+        let is_read = is_tex_read(&instr.op)
+            || matches!(instr.op, Op::Ld(_) | Op::SuLd(_));
+        if is_read {
+            for dst in instr.dsts() {
+                if let Dst::Reg(reg) = dst {
+                    if reg.file() == self.file {
+                        for r in reg.idx_range() {
+                            self.pending.insert(r.try_into().unwrap());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// What it costs to get everything that's in a range of registers out of
+    /// the way, and the components of `vec` into it, if there are any
+    fn reg_range_cost(&self, reg: u32, comps: u8, vec: &[SSAValue]) -> u32 {
+        // A move of something that's pending makes the program wait for it
+        // before anyone needs it. That's worse than any number of moves.
+        const MOVE: u32 = 1;
+        const WAIT: u32 = 64;
+
+        let mut cost = 0;
+        for c in 0..u32::from(comps) {
+            let reg = reg + c;
+            let there = self.try_get_ssa(reg);
+            if let Some(ssa) = vec.get(usize::try_from(c).unwrap()) {
+                if there == Some(*ssa) {
+                    continue;
+                }
+                cost += MOVE;
+            }
+            if there.is_some() {
+                let pending = self.pending.contains(reg.try_into().unwrap());
+                cost += if pending { WAIT } else { MOVE };
+            }
+        }
+        cost
     }
 
     fn try_find_unset_reg_range(
@@ -517,10 +570,6 @@ impl<'a> VecRegAllocator<'a> {
         self.pinned.contains(reg.try_into().unwrap())
     }
 
-    fn reg_range_is_unpinned(&self, reg: u32, comps: u8) -> bool {
-        RegAllocator::reg_range_is_unset(&self.pinned, reg, comps)
-    }
-
     fn assign_pin_reg(&mut self, ssa: SSAValue, reg: u32) -> RegRef {
         self.pin_reg(reg);
         self.ra.assign_reg(ssa, reg);
@@ -549,6 +598,28 @@ impl<'a> VecRegAllocator<'a> {
             align_mul,
             align_offset,
         )
+    }
+
+    /// Of all the ranges without a pinned register, the one that costs least to
+    /// put `vec` into, or to clear if `vec` is empty
+    fn try_find_cheapest_reg_range(
+        &self,
+        comps: u8,
+        align: u8,
+        vec: &[SSAValue],
+    ) -> Option<u32> {
+        let mut best = None;
+        let mut start_reg = 0;
+        while let Some(reg) =
+            self.try_find_unpinned_reg_range(start_reg, comps, align, 0)
+        {
+            let cost = self.ra.reg_range_cost(reg, comps, vec);
+            if best.is_none_or(|(best_cost, _)| cost < best_cost) {
+                best = Some((cost, reg));
+            }
+            start_reg = reg + u32::from(align);
+        }
+        best.map(|(_, reg)| reg)
     }
 
     pub fn evict_ssa(&mut self, ssa: SSAValue, old_reg: u32) {
@@ -646,29 +717,7 @@ impl<'a> VecRegAllocator<'a> {
         let reg = self
             .ra
             .try_find_unused_reg_range(0, comps, align, 0)
-            .or_else(|| {
-                for c in 0..comps {
-                    let ssa = vec[usize::from(c)];
-                    let Some(comp_reg) = self.ra.try_get_reg(ssa) else {
-                        continue;
-                    };
-
-                    let vec_reg = comp_reg & !u32::from(align - 1);
-                    if comp_reg != vec_reg + u32::from(c) {
-                        continue;
-                    }
-
-                    if vec_reg + u32::from(comps) > self.ra.num_regs {
-                        continue;
-                    }
-
-                    if self.reg_range_is_unpinned(vec_reg, comps) {
-                        return Some(vec_reg);
-                    }
-                }
-                None
-            })
-            .or_else(|| self.try_find_unpinned_reg_range(0, comps, align, 0))
+            .or_else(|| self.try_find_cheapest_reg_range(comps, align, vec))
             .expect("Failed to find an unpinned register range");
 
         for c in 0..comps {
@@ -689,7 +738,7 @@ impl<'a> VecRegAllocator<'a> {
         }
 
         let reg = self
-            .try_find_unpinned_reg_range(0, comps, align, 0)
+            .try_find_cheapest_reg_range(comps, align, &[])
             .expect("Failed to find an unpinned register range");
 
         for c in 0..comps {
@@ -1267,6 +1316,7 @@ impl AssignRegsBlock {
                         pcopy,
                         file,
                     );
+                    file.update_pending(&instr);
                 }
                 self.ra.free_killed(dsts_killed);
                 Some(instr)
