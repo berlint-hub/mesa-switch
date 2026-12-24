@@ -61,6 +61,20 @@ nouveau_horizon_get_gm20b_info(struct nv_device_info *info_out)
    info_out->nc_atom_size_B = 128;
 }
 
+enum nouveau_horizon_status
+nouveau_horizon_get_gpu_time(uint64_t *ns_out)
+{
+   u64 ticks;
+
+   if (ns_out == NULL)
+      return NOUVEAU_HORIZON_ERROR_INVALID_ARGUMENT;
+   if (R_FAILED(nvGpuGetTimestamp(&ticks)))
+      return NOUVEAU_HORIZON_ERROR_DEVICE_LOST;
+
+   *ns_out = nouveau_horizon_gpu_ticks_to_ns(ticks);
+   return NOUVEAU_HORIZON_SUCCESS;
+}
+
 void
 nouveau_horizon_add_zcull_info(struct nv_device_info *info_out)
 {

@@ -35,6 +35,7 @@
 #ifndef __SWITCH__
 #include <sys/sysmacros.h>
 #else
+#include "nouveau/horizon/nouveau_horizon.h"
 /* Switch has no DRM device files; render_dev/primary_dev are always 0,
  * so these macros are only used in unreachable code. */
 #define major(dev) ((unsigned)(((dev) >> 8) & 0xff))
@@ -994,8 +995,13 @@ nvk_get_device_properties(const struct nvk_instance *instance,
       .storageImageSampleCounts = sample_counts,
       .maxSampleMaskWords = 1,
       .timestampComputeAndGraphics = true,
+#ifdef __SWITCH__
+      .timestampPeriod = (float)NOUVEAU_HORIZON_GPU_TICK_NUM /
+                         NOUVEAU_HORIZON_GPU_TICK_DEN,
+#else
       /* FIXME: Is timestamp period actually 1? */
       .timestampPeriod = 1.0f,
+#endif
       .maxClipDistances = 8,
       .maxCullDistances = 8,
       .maxCombinedClipAndCullDistances = 8,

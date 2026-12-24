@@ -28,8 +28,22 @@
 #include "nvc0/nvc0_query_hw_metric.h"
 #include "nvc0/nvc0_query_hw_sm.h"
 #include "util/os_time.h"
+#ifdef __SWITCH__
+#include "nouveau/horizon/nouveau_horizon.h"
+#endif
 
 #define NVC0_HW_QUERY_ALLOC_SPACE 256
+
+/* A time the GPU wrote, in nanoseconds: what its clock counts elsewhere. */
+static inline uint64_t
+nvc0_hw_query_ns(uint64_t time)
+{
+#ifdef __SWITCH__
+   return nouveau_horizon_gpu_ticks_to_ns(time);
+#else
+   return time;
+#endif
+}
 
 #ifdef __SWITCH__
 #define NVC0_SWITCH_QUERY_SLOT_SIZE 128
@@ -652,14 +666,14 @@ nvc0_hw_get_query_result(struct nvc0_context *nvc0, struct nvc0_query *q,
       res8[0] = data64[0] != data64[2];
       break;
    case PIPE_QUERY_TIMESTAMP:
-      res64[0] = data64[1];
+      res64[0] = nvc0_hw_query_ns(data64[1]);
       break;
    case PIPE_QUERY_TIMESTAMP_DISJOINT:
       res64[0] = 1000000000;
       res8[8] = false;
       break;
    case PIPE_QUERY_TIME_ELAPSED:
-      res64[0] = data64[1] - data64[3];
+      res64[0] = nvc0_hw_query_ns(data64[1] - data64[3]);
       break;
    case PIPE_QUERY_PIPELINE_STATISTICS:
       for (i = 0; i < 11; ++i)
