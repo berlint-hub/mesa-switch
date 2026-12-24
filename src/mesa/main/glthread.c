@@ -523,6 +523,33 @@ glthread_finalize_batch(struct glthread_state *glthread,
    glthread->LastBindBuffer2 = NULL;
 }
 
+/* The batch to fill once the current one was submitted: the free one with the
+ * lowest number. Batches run in the order they were submitted in, so the first
+ * one that has not run ends the look for those that have. One is always free:
+ * the queue holds two batches less than there are, and one can be running.
+ */
+static unsigned
+glthread_next_free_batch(struct glthread_state *glthread)
+{
+   STATIC_ASSERT(MARSHAL_MAX_BATCHES <= 64);
+
+   while (glthread->num_submitted) {
+      const unsigned oldest =
+         glthread->submitted_order[glthread->submitted_first];
+
+      if (!util_queue_fence_is_signalled(&glthread->batches[oldest].fence))
+         break;
+
+      glthread->submitted &= ~BITFIELD64_BIT(oldest);
+      glthread->submitted_first =
+         (glthread->submitted_first + 1) % MARSHAL_MAX_BATCHES;
+      glthread->num_submitted--;
+   }
+
+   assert(glthread->num_submitted < MARSHAL_MAX_BATCHES);
+   return ffsll(~glthread->submitted) - 1;
+}
+
 /* Hands the batch being filled to the GL thread, even an empty one. */
 static void
 glthread_submit_batch(struct gl_context *ctx)
@@ -551,7 +578,11 @@ glthread_submit_batch(struct gl_context *ctx)
       glthread_perf_log(ctx, "periodic", false, now_ns);
    }
    glthread->last = glthread->next;
-   glthread->next = (glthread->next + 1) % MARSHAL_MAX_BATCHES;
+   glthread->submitted |= BITFIELD64_BIT(glthread->last);
+   glthread->submitted_order[(glthread->submitted_first +
+                              glthread->num_submitted++) %
+                             MARSHAL_MAX_BATCHES] = glthread->last;
+   glthread->next = glthread_next_free_batch(glthread);
    glthread->next_batch = &glthread->batches[glthread->next];
 }
 
