@@ -229,7 +229,10 @@ nvk_bindings_rs_gen = rust.bindgen(
     '--allowlist-function', 'vk_buffer_address',
     '--allowlist-var', '.*SUBC.*',
   ],
-  include_directories : include_directories('.'),
+  # Mesa's own Vulkan headers before those of an older version that the
+  # directory of a dependency may have: this command names the dependencies'
+  # directories first.
+  include_directories : [inc_include, include_directories('.')],
   dependencies : nvk_deps,
 )
 
