@@ -112,10 +112,13 @@ util_queue_fence_reset(struct util_queue_fence *fence)
 #endif
 }
 
+/* Whoever sees the fence signalled goes on with what the job wrote, so this
+ * has to be an acquire: ARM reads later data earlier otherwise.
+ */
 static inline bool
 util_queue_fence_is_signalled(struct util_queue_fence *fence)
 {
-   return p_atomic_read_relaxed(&fence->val) == 0;
+   return p_atomic_read(&fence->val) == 0;
 }
 #endif
 
@@ -147,10 +150,13 @@ util_queue_fence_reset(struct util_queue_fence *fence)
    fence->signalled = 0;
 }
 
+/* Whoever sees the fence signalled goes on with what the job wrote, so this
+ * has to be an acquire: ARM reads later data earlier otherwise.
+ */
 static inline bool
 util_queue_fence_is_signalled(struct util_queue_fence *fence)
 {
-   return fence->signalled != 0;
+   return p_atomic_read(&fence->signalled) != 0;
 }
 #else
 static inline void
