@@ -44,9 +44,16 @@
  *
  * One batch is being executed, one batch is being filled, the rest are
  * waiting batches. There must be at least 1 slot for a waiting batch,
- * so the minimum number of batches is 3.
+ * so the minimum number of batches is 3. No more than 64: a bit for each.
+ *
+ * The free one with the lowest number is filled next, so a short queue stays
+ * in the same few batches, and those in the CPU's cache, however many there
+ * are. The many are for a program that makes a frame's calls faster than
+ * they can be run and has other work to do before the next frame's: with 8
+ * of them Doom 3 on the Switch waited for a free one 3% of its time, 4 ms in
+ * some of its slow frames, with this thread idle for two thirds of it.
  */
-#define MARSHAL_MAX_BATCHES 8
+#define MARSHAL_MAX_BATCHES 64
 
 /* Special value for glEnableClientState(GL_PRIMITIVE_RESTART_NV). */
 #define VERT_ATTRIB_PRIMITIVE_RESTART_NV -1
@@ -254,8 +261,18 @@ struct glthread_state
    unsigned pin_thread_counter;
    unsigned thread_sched_state;
 
-   /** The ring of batches in memory. */
+   /** The batches in memory. */
    struct glthread_batch batches[MARSHAL_MAX_BATCHES];
+
+   /**
+    * The batches that were submitted and have not been seen to have run since:
+    * a bit for each, and their numbers in the order they were submitted in,
+    * from submitted_first on.
+    */
+   uint64_t submitted;
+   uint8_t submitted_order[MARSHAL_MAX_BATCHES];
+   unsigned submitted_first;
+   unsigned num_submitted;
 
    /** Pointer to the batch currently being filled. */
    struct glthread_batch *next_batch;

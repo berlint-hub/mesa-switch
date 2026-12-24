@@ -174,7 +174,8 @@ void
 util_queue_fence_signal(struct util_queue_fence *fence)
 {
    mtx_lock(&fence->mutex);
-   fence->signalled = true;
+   /* A release for util_queue_fence_is_signalled, which takes no lock. */
+   p_atomic_set(&fence->signalled, true);
    u_cnd_monotonic_broadcast(&fence->cond);
    mtx_unlock(&fence->mutex);
 }
