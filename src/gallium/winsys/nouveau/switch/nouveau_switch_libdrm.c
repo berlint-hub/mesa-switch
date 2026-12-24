@@ -683,8 +683,9 @@ nouveau_getparam(struct nouveau_device *device, uint64_t param,
       *value = 0;
       return 0;
    case NOUVEAU_GETPARAM_PTIMER_TIME:
-      *value = os_time_get_nano();
-      return 0;
+      /* In nanoseconds, as a timestamp query answers (nvc0_query_hw.c). */
+      return nouveau_switch_horizon_status_to_errno(
+         nouveau_horizon_get_gpu_time(value));
    default:
       return -EINVAL;
    }

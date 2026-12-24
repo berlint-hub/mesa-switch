@@ -431,11 +431,32 @@ nouveau_horizon_runtime_put(struct nouveau_horizon_runtime *runtime);
 void
 nouveau_horizon_runtime_shutdown(void (*step)(const char *what));
 
+/* The clock behind a GPU timestamp, and behind nvGpuGetTimestamp(), does not
+ * count nanoseconds here: it runs at 32 times Tegra X1's 19.2 MHz, 614.4 MHz.
+ * That is 625/384 of a nanosecond a tick, what deko3d's dkTimestampToNs() and
+ * Linux' nvgpu (PTIMER, 31.25 MHz over 19.2) go by too.
+ */
+#define NOUVEAU_HORIZON_GPU_TICK_NUM 625
+#define NOUVEAU_HORIZON_GPU_TICK_DEN 384
+
+static inline uint64_t
+nouveau_horizon_gpu_ticks_to_ns(uint64_t ticks)
+{
+   /* In two parts: the product of a whole timestamp may not fit. */
+   return ticks / NOUVEAU_HORIZON_GPU_TICK_DEN * NOUVEAU_HORIZON_GPU_TICK_NUM +
+          ticks % NOUVEAU_HORIZON_GPU_TICK_DEN * NOUVEAU_HORIZON_GPU_TICK_NUM /
+             NOUVEAU_HORIZON_GPU_TICK_DEN;
+}
+
 /* Fill all GM20B information which is independent of a logical address
  * space.  This call does not acquire libnx services.
  */
 void
 nouveau_horizon_get_gm20b_info(struct nv_device_info *info_out);
+
+/* The GPU's clock now, in nanoseconds. Requires a live runtime reference. */
+enum nouveau_horizon_status
+nouveau_horizon_get_gpu_time(uint64_t *ns_out);
 
 /* Requires a live runtime reference. Invalid geometry leaves ZCULL disabled. */
 void
