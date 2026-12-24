@@ -236,6 +236,16 @@ nvk_bindings_rs_gen = rust.bindgen(
   dependencies : nvk_deps,
 )
 
+# Only what the wrappers are compiled with. With the dependencies' libraries,
+# this archive would carry a second copy of the Vulkan runtime, and a program
+# for the Switch gets every private archive in one libvulkan.a: the linker then
+# finds the runtime both here and in libnvk.
+nvk_header_deps = declare_dependency(dependencies : nvk_deps).partial_dependency(
+  compile_args : true,
+  includes : true,
+  sources : true,
+)
+
 libnvk_bindings_rs_extern = static_library(
   'nvk_bindings_rs_extern',
   nvk_bindings_rs_gen[1],
@@ -244,7 +254,7 @@ libnvk_bindings_rs_extern = static_library(
     '-Wno-missing-prototypes',
   ],
   include_directories : nvk_include_directories,
-  dependencies : nvk_deps,
+  dependencies : nvk_header_deps,
 )
 
 libnvk_bindings_rs = static_library(
