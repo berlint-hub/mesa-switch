@@ -33,5 +33,7 @@
 struct _glapi_table;
 
 extern void _mesa_array_element(struct gl_context *ctx, GLint elt);
+extern void _mesa_array_element_copied(struct gl_context *ctx, GLbitfield enabled,
+                                       const void *data, unsigned size);
 
 #endif /* API_ARRAYELT_H */

@@ -1472,6 +1472,40 @@ _mesa_array_element(struct gl_context *ctx, GLint elt)
 
 
 /**
+ * glArrayElement of arrays in the program's memory, whose element glthread
+ * copied when the program made the call: the elements of the enabled arrays
+ * one after another in the order _mesa_array_element emits them, each taking
+ * a multiple of 4 bytes. Only for the conventional arrays.
+ */
+void
+_mesa_array_element_copied(struct gl_context *ctx, GLbitfield enabled,
+                           const void *data, unsigned size)
+{
+   const struct gl_vertex_array_object *vao = ctx->Array.VAO;
+   const GLubyte *src = data;
+   unsigned expected = 0;
+
+   u_foreach_bit(attrib, enabled)
+      expected += align(vao->VertexAttrib[attrib].Format._ElementSize, 4);
+
+   /* glthread takes every gl*Pointer call as it is. One that was an error left
+    * this context's array as it was, and there is no element of that one.
+    */
+   if (enabled != vao->Enabled || expected != size)
+      return;
+
+   u_foreach_bit(attrib, enabled & ~VERT_BIT_POS) {
+      const struct gl_vertex_format *format = &vao->VertexAttrib[attrib].Format;
+      func_nv(format)(attrib, src);
+      src += align(format->_ElementSize, 4);
+   }
+
+   if (enabled & VERT_BIT_POS)
+      func_nv(&vao->VertexAttrib[VERT_ATTRIB_POS].Format)(0, src);
+}
+
+
+/**
  * Called via glArrayElement() and glDrawArrays().
  * Issue the glNormal, glVertex, glColor, glVertexAttrib, etc functions
  * for all enabled vertex arrays (for elt-th element).
