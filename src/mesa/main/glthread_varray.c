@@ -26,7 +26,8 @@
  * to serve glthread.
  */
 
-#include "main/glthread.h"
+#include "main/glthread_marshal.h"
+#include "main/api_arrayelt.h"
 #include "main/glformats.h"
 #include "main/mtypes.h"
 #include "main/hash.h"
@@ -773,4 +774,88 @@ _mesa_glthread_unbind_uploaded_vbos(struct gl_context *ctx)
    /* Iterate over all VAOs. */
    _mesa_HashWalk(&ctx->Array.Objects, unbind_uploaded_vbos, ctx);
    unbind_uploaded_vbos(ctx->Array.DefaultVAO, ctx);
+}
+
+struct marshal_cmd_ArrayElement
+{
+   struct marshal_cmd_base cmd_base;
+   uint16_t num_slots;
+   uint16_t size;       /**< of data, in bytes */
+   GLbitfield enabled;
+   uint8_t data[];      /**< the element of each enabled array */
+};
+
+uint32_t
+_mesa_unmarshal_ArrayElement(struct gl_context *ctx,
+                             const struct marshal_cmd_ArrayElement *restrict cmd)
+{
+   _mesa_array_element_copied(ctx, cmd->enabled, cmd->data, cmd->size);
+   return cmd->num_slots;
+}
+
+/* The element of the array of the attribute, or NULL if it is not one to copy
+ * here: in a buffer object, or of a type with no conventional meaning.
+ */
+static inline const void *
+user_element(const struct glthread_vao *vao, unsigned attrib, GLint elt)
+{
+   const struct glthread_attrib *array = &vao->Attrib[attrib];
+   const struct glthread_attrib *binding = &vao->Attrib[array->BufferIndex];
+   const GLenum type = array->Format.Type;
+
+   if (!(vao->UserPointerMask & (1u << array->BufferIndex)) || !binding->Pointer ||
+       !((type >= GL_BYTE && type <= GL_FLOAT) || type == GL_DOUBLE) ||
+       array->ElementSize > 32)
+      return NULL;
+
+   return (const uint8_t *)binding->Pointer + array->RelativeOffset +
+          (ptrdiff_t)elt * binding->Stride;
+}
+
+/* Programs of the 1990s draw models with a glArrayElement for each vertex,
+ * from arrays in their memory. Those are read here, so that the vertex can
+ * wait in the queue like glVertex's: the program may change them right after
+ * the call, and used to wait at every vertex until the GL thread had read them
+ * (Anachronox: 70% of its thread's time).
+ */
+void GLAPIENTRY
+_mesa_marshal_ArrayElement(GLint i)
+{
+   GET_CURRENT_CONTEXT(ctx);
+   struct glthread_state *glthread = &ctx->GLThread;
+   const struct glthread_vao *vao = glthread->CurrentVAO;
+   const GLbitfield enabled = vao->UserEnabled;
+   const void *elements[VERT_ATTRIB_MAX];
+   unsigned size = 0;
+
+   if ((enabled & ~VERT_BIT_FF_ALL) || glthread->_PrimitiveRestart)
+      goto sync;
+
+   u_foreach_bit(attrib, enabled) {
+      elements[attrib] = user_element(vao, attrib, i);
+      if (!elements[attrib])
+         goto sync;
+      size += align(vao->Attrib[attrib].ElementSize, 4);
+   }
+
+   const unsigned cmd_size = sizeof(struct marshal_cmd_ArrayElement) + size;
+   struct marshal_cmd_ArrayElement *cmd =
+      _mesa_glthread_allocate_command(ctx, DISPATCH_CMD_ArrayElement, cmd_size);
+   uint8_t *data = cmd->data;
+
+   cmd->num_slots = align(cmd_size, 8) / 8;
+   cmd->size = size;
+   cmd->enabled = enabled;
+
+   u_foreach_bit(attrib, enabled & ~VERT_BIT_POS) {
+      memcpy(data, elements[attrib], vao->Attrib[attrib].ElementSize);
+      data += align(vao->Attrib[attrib].ElementSize, 4);
+   }
+   if (enabled & VERT_BIT_POS)
+      memcpy(data, elements[VERT_ATTRIB_POS], vao->Attrib[VERT_ATTRIB_POS].ElementSize);
+   return;
+
+sync:
+   _mesa_glthread_finish_before(ctx, "ArrayElement");
+   CALL_ArrayElement(ctx->Dispatch.Current, (i));
 }
