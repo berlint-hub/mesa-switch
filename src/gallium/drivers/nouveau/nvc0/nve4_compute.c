@@ -463,11 +463,26 @@ static bool
 nve4_state_validate_cp(struct nvc0_context *nvc0, uint32_t mask)
 {
    bool ret;
+#ifdef __SWITCH__
+   const uint64_t text_boundaries = nvc0->screen->switch_text_boundaries;
+#endif
 
    ret = nvc0_state_validate(nvc0, mask, validate_list_cp,
                              ARRAY_SIZE(validate_list_cp), &nvc0->dirty_cp,
                              nvc0->bufctx_cp);
 
+#ifdef __SWITCH__
+   /* nvc0_compprog_validate flushed the code cache right after queueing the
+    * upload; the boundary that makes the upload visible came only now.  Where
+    * the text heap gave a new shader the place of a deleted one, as in a
+    * program's second context, the compute engine could run the old code out
+    * of its cache and write to memory that is gone.  Flush again.
+    */
+   if (ret && text_boundaries != nvc0->screen->switch_text_boundaries) {
+      BEGIN_NVC0(nvc0->base.pushbuf, NVE4_CP(FLUSH), 1);
+      PUSH_DATA (nvc0->base.pushbuf, NVE4_COMPUTE_FLUSH_CODE);
+   }
+#endif
    if (unlikely(nvc0->state.flushed))
       nvc0_bufctx_fence(nvc0, nvc0->bufctx_cp, true);
    return ret;

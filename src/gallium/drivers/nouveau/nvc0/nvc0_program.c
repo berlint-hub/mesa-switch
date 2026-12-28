@@ -877,6 +877,7 @@ nvc0_program_full_text_barrier(struct nvc0_context *nvc0, bool pressure)
 
    if (uploads_pending) {
       screen->switch_shader_upload_pending = false;
+      screen->switch_text_boundaries++;
       if (screen->switch_diagnostics_enabled)
          stats->upload_batches++;
    }
