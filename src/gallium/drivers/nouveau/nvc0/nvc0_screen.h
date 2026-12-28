@@ -146,6 +146,7 @@ struct nvc0_screen {
    struct nouveau_bo *text;
 #ifdef __SWITCH__
    uint64_t switch_text_generation;
+   uint64_t switch_text_boundaries; /* after uploads; state_lock */
    uint64_t switch_zbc_generation;
    bool switch_diagnostics_enabled;
    bool switch_shader_upload_pending;
