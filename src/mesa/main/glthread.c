@@ -274,6 +274,11 @@ glthread_unmarshal_batch(void *job, void *gdata, int thread_index)
       void (*after)(struct gl_context *, void *) = batch->after;
 
       batch->after = NULL;
+      /* Its calls go through this thread's table, and glBegin and glEnd only
+       * change the context's: after a batch that starts between the two the
+       * thread is still left with the one that refuses nearly everything.
+       */
+      _mesa_glapi_set_dispatch(ctx->Dispatch.Current);
       after(ctx, batch->after_data);
    }
 
