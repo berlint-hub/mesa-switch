@@ -57,7 +57,8 @@
                marshal_count="_mesa_fog_enum_to_count(pname)"/>
     </function>
 
-    <function name="Frustumx" es1="1.0" deprecated="3.1">
+    <function name="Frustumx" es1="1.0" deprecated="3.1"
+              marshal_call_after="_mesa_glthread_modelview_lost(ctx);">
         <param name="left" type="GLfixed"/>
         <param name="right" type="GLfixed"/>
         <param name="bottom" type="GLfixed"/>
@@ -94,7 +95,8 @@
         <param name="width" type="GLfixed"/>
     </function>
 
-    <function name="LoadMatrixx" es1="1.0" deprecated="3.1">
+    <function name="LoadMatrixx" es1="1.0" deprecated="3.1"
+              marshal_call_after="_mesa_glthread_modelview_lost(ctx);">
         <param name="m" type="const GLfixed *" count="16"/>
     </function>
 
@@ -111,7 +113,8 @@
                marshal_count="_mesa_material_enum_to_count(pname)"/>
     </function>
 
-    <function name="MultMatrixx" es1="1.0" deprecated="3.1">
+    <function name="MultMatrixx" es1="1.0" deprecated="3.1"
+              marshal_call_after="_mesa_glthread_modelview_lost(ctx);">
         <param name="m" type="const GLfixed *" count="16"/>
     </function>
 
@@ -129,7 +132,8 @@
         <param name="nz" type="GLfixed"/>
     </function>
 
-    <function name="Orthox" es1="1.0" deprecated="3.1">
+    <function name="Orthox" es1="1.0" deprecated="3.1"
+              marshal_call_after="_mesa_glthread_modelview_lost(ctx);">
         <param name="left" type="GLfixed"/>
         <param name="right" type="GLfixed"/>
         <param name="bottom" type="GLfixed"/>
@@ -147,7 +151,8 @@
         <param name="units" type="GLfixed"/>
     </function>
 
-    <function name="Rotatex" es1="1.0" deprecated="3.1">
+    <function name="Rotatex" es1="1.0" deprecated="3.1"
+              marshal_call_after="_mesa_glthread_modelview_lost(ctx);">
         <param name="angle" type="GLfixed"/>
         <param name="x" type="GLfixed"/>
         <param name="y" type="GLfixed"/>
@@ -159,7 +164,8 @@
         <param name="invert" type="GLboolean"/>
     </function>
 
-    <function name="Scalex" es1="1.0" deprecated="3.1">
+    <function name="Scalex" es1="1.0" deprecated="3.1"
+              marshal_call_after="_mesa_glthread_modelview_lost(ctx);">
         <param name="x" type="GLfixed"/>
         <param name="y" type="GLfixed"/>
         <param name="z" type="GLfixed"/>
@@ -184,14 +190,16 @@
         <param name="param" type="GLfixed"/>
     </function>
 
-    <function name="Translatex" es1="1.0" deprecated="3.1">
+    <function name="Translatex" es1="1.0" deprecated="3.1"
+              marshal_call_after="_mesa_glthread_modelview_lost(ctx);">
         <param name="x" type="GLfixed"/>
         <param name="y" type="GLfixed"/>
         <param name="z" type="GLfixed"/>
     </function>
 
     <!-- from GL_OES_single_precision -->
-    <function name="Frustumf" es1="1.0" deprecated="3.1">
+    <function name="Frustumf" es1="1.0" deprecated="3.1"
+              marshal_call_after="_mesa_glthread_modelview_lost(ctx);">
         <param name="left" type="GLfloat"/>
         <param name="right" type="GLfloat"/>
         <param name="bottom" type="GLfloat"/>
@@ -200,7 +208,8 @@
         <param name="zFar" type="GLfloat"/>
     </function>
 
-    <function name="Orthof" es1="1.0" deprecated="3.1">
+    <function name="Orthof" es1="1.0" deprecated="3.1"
+              marshal_call_after="_mesa_glthread_modelview_lost(ctx);">
         <param name="left" type="GLfloat"/>
         <param name="right" type="GLfloat"/>
         <param name="bottom" type="GLfloat"/>

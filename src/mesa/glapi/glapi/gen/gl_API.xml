@@ -2709,12 +2709,12 @@
         <glx sop="114" handcode="client"/>
     </function>
 
-    <function name="GetError" es1="1.0" es2="2.0">
+    <function name="GetError" es1="1.0" es2="2.0" marshal="custom">
         <return type="GLenum"/>
         <glx sop="115" handcode="client"/>
     </function>
 
-    <function name="GetFloatv" es1="1.1" es2="2.0">
+    <function name="GetFloatv" es1="1.1" es2="2.0" marshal="custom">
         <param name="pname" type="GLenum"/>
         <param name="params" type="GLfloat *" output="true" variable_param="pname"/>
         <glx sop="116" handcode="client"/>
@@ -2902,7 +2902,8 @@
         <glx rop="174"/>
     </function>
 
-    <function name="Frustum" deprecated="3.1" exec="dlist">
+    <function name="Frustum" deprecated="3.1" exec="dlist"
+              marshal_call_after="_mesa_glthread_modelview_changed(ctx);">
         <param name="left" type="GLdouble"/>
         <param name="right" type="GLdouble"/>
         <param name="bottom" type="GLdouble"/>
@@ -2912,16 +2913,19 @@
         <glx rop="175"/>
     </function>
 
-    <function name="LoadIdentity" es1="1.0" deprecated="3.1" exec="dlist">
+    <function name="LoadIdentity" es1="1.0" deprecated="3.1" exec="dlist"
+              marshal_call_after="_mesa_glthread_modelview_load(ctx, NULL);">
         <glx rop="176"/>
     </function>
 
-    <function name="LoadMatrixf" es1="1.0" deprecated="3.1" exec="dlist">
+    <function name="LoadMatrixf" es1="1.0" deprecated="3.1" exec="dlist"
+              marshal_call_after="if (m) _mesa_glthread_modelview_load(ctx, m);">
         <param name="m" type="const GLfloat *" count="16"/>
         <glx rop="177"/>
     </function>
 
-    <function name="LoadMatrixd" deprecated="3.1" exec="dlist">
+    <function name="LoadMatrixd" deprecated="3.1" exec="dlist"
+              marshal_call_after="_mesa_glthread_modelview_changed(ctx);">
         <param name="m" type="const GLdouble *" count="16"/>
         <glx rop="178"/>
     </function>
@@ -2933,17 +2937,20 @@
     </function>
 
     <function name="MultMatrixf" es1="1.0" deprecated="3.1" exec="dlist"
-              marshal_call_before="if (_mesa_matrix_is_identity(m)) return;">
+              marshal_call_before="if (_mesa_matrix_is_identity(m)) return;"
+              marshal_call_after="_mesa_glthread_modelview_multiply(ctx, m);">
         <param name="m" type="const GLfloat *" count="16"/>
         <glx rop="180"/>
     </function>
 
-    <function name="MultMatrixd" deprecated="3.1" exec="dlist">
+    <function name="MultMatrixd" deprecated="3.1" exec="dlist"
+              marshal_call_after="_mesa_glthread_modelview_changed(ctx);">
         <param name="m" type="const GLdouble *" count="16"/>
         <glx rop="181"/>
     </function>
 
-    <function name="Ortho" deprecated="3.1" exec="dlist">
+    <function name="Ortho" deprecated="3.1" exec="dlist"
+              marshal_call_after="_mesa_glthread_modelview_changed(ctx);">
         <param name="left" type="GLdouble"/>
         <param name="right" type="GLdouble"/>
         <param name="bottom" type="GLdouble"/>
@@ -2963,7 +2970,8 @@
         <glx rop="184"/>
     </function>
 
-    <function name="Rotated" deprecated="3.1" exec="dlist">
+    <function name="Rotated" deprecated="3.1" exec="dlist"
+              marshal_call_after="_mesa_glthread_modelview_rotate(ctx, angle, x, y, z);">
         <param name="angle" type="GLdouble"/>
         <param name="x" type="GLdouble"/>
         <param name="y" type="GLdouble"/>
@@ -2971,7 +2979,8 @@
         <glx rop="185"/>
     </function>
 
-    <function name="Rotatef" es1="1.0" deprecated="3.1" exec="dlist">
+    <function name="Rotatef" es1="1.0" deprecated="3.1" exec="dlist"
+              marshal_call_after="_mesa_glthread_modelview_rotate(ctx, angle, x, y, z);">
         <param name="angle" type="GLfloat"/>
         <param name="x" type="GLfloat"/>
         <param name="y" type="GLfloat"/>
@@ -2979,28 +2988,32 @@
         <glx rop="186"/>
     </function>
 
-    <function name="Scaled" deprecated="3.1" exec="dlist">
+    <function name="Scaled" deprecated="3.1" exec="dlist"
+              marshal_call_after="_mesa_glthread_modelview_scale(ctx, x, y, z);">
         <param name="x" type="GLdouble"/>
         <param name="y" type="GLdouble"/>
         <param name="z" type="GLdouble"/>
         <glx rop="187"/>
     </function>
 
-    <function name="Scalef" es1="1.0" deprecated="3.1" exec="dlist">
+    <function name="Scalef" es1="1.0" deprecated="3.1" exec="dlist"
+              marshal_call_after="_mesa_glthread_modelview_scale(ctx, x, y, z);">
         <param name="x" type="GLfloat"/>
         <param name="y" type="GLfloat"/>
         <param name="z" type="GLfloat"/>
         <glx rop="188"/>
     </function>
 
-    <function name="Translated" deprecated="3.1" exec="dlist">
+    <function name="Translated" deprecated="3.1" exec="dlist"
+              marshal_call_after="_mesa_glthread_modelview_translate(ctx, x, y, z);">
         <param name="x" type="GLdouble"/>
         <param name="y" type="GLdouble"/>
         <param name="z" type="GLdouble"/>
         <glx rop="189"/>
     </function>
 
-    <function name="Translatef" es1="1.0" deprecated="3.1" exec="dlist">
+    <function name="Translatef" es1="1.0" deprecated="3.1" exec="dlist"
+              marshal_call_after="_mesa_glthread_modelview_translate(ctx, x, y, z);">
         <param name="x" type="GLfloat"/>
         <param name="y" type="GLfloat"/>
         <param name="z" type="GLfloat"/>
@@ -4527,22 +4540,26 @@
         <glx rop="213"/>
     </function>
 
-    <function name="LoadTransposeMatrixf" deprecated="3.1" exec="dlist">
+    <function name="LoadTransposeMatrixf" deprecated="3.1" exec="dlist"
+              marshal_call_after="_mesa_glthread_modelview_changed(ctx);">
         <param name="m" type="const GLfloat *" count="16"/>
         <glx handcode="true"/>
     </function>
 
-    <function name="LoadTransposeMatrixd" deprecated="3.1" exec="dlist">
+    <function name="LoadTransposeMatrixd" deprecated="3.1" exec="dlist"
+              marshal_call_after="_mesa_glthread_modelview_changed(ctx);">
         <param name="m" type="const GLdouble *" count="16"/>
         <glx handcode="true"/>
     </function>
 
-    <function name="MultTransposeMatrixf" deprecated="3.1" exec="dlist">
+    <function name="MultTransposeMatrixf" deprecated="3.1" exec="dlist"
+              marshal_call_after="_mesa_glthread_modelview_changed(ctx);">
         <param name="m" type="const GLfloat *" count="16"/>
         <glx handcode="true"/>
     </function>
 
-    <function name="MultTransposeMatrixd" deprecated="3.1" exec="dlist">
+    <function name="MultTransposeMatrixd" deprecated="3.1" exec="dlist"
+              marshal_call_after="_mesa_glthread_modelview_changed(ctx);">
         <param name="m" type="const GLdouble *" count="16"/>
         <glx handcode="true"/>
     </function>

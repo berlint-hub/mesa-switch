@@ -106,6 +106,13 @@ ahead of the GL thread.  A present that fails is reported by the next
 ``eglSwapBuffers``.  ``MESA_SWITCH_GLTHREAD_SWAP=0``, read when the surface is
 created, presents from the calling thread instead.
 
+With glthread, two calls that waited for it are answered in the program's
+thread: ``glGetFloatv(GL_MODELVIEW_MATRIX)`` from the second one on, from a
+copy kept with the context's own matrix functions, and ``glGetError`` for a
+program that asks once a frame and has been told of no error for 60 frames,
+from what has been run by then (an error in the rest is what a later frame's
+call returns).  ``MESA_GLTHREAD_ASYNC_GET=false`` has both wait again.
+
 ``horizon_egl_next_swap_hook(hook, data)`` (declare it yourself; it has no
 header) has the next ``eglSwapBuffers`` of the calling thread call
 ``hook(data)`` before presenting, with the swapping context current, on the

@@ -579,11 +579,31 @@ _mesa_glthread_IsEnabled(struct gl_context *ctx, GLenum cap)
    }
 }
 
+/* The modelview matrices are not followed any more (glthread.h). */
+static inline void
+_mesa_glthread_modelview_give_up(struct gl_context *ctx)
+{
+   ctx->GLThread.ModelviewFollowed = false;
+   ctx->GLThread.ModelviewGivenUp = true;
+}
+
+/* A call that is an error between glBegin and glEnd, and is followed as if it
+ * was not.
+ */
+static inline void
+_mesa_glthread_modelview_not_inside_begin_end(struct gl_context *ctx)
+{
+   if (unlikely(ctx->GLThread.inside_begin_end))
+      _mesa_glthread_modelview_give_up(ctx);
+}
+
 static inline void
 _mesa_glthread_PushAttrib(struct gl_context *ctx, GLbitfield mask)
 {
    if (ctx->GLThread.ListMode == GL_COMPILE)
       return;
+
+   _mesa_glthread_modelview_not_inside_begin_end(ctx);
 
    if (ctx->GLThread.AttribStackDepth >= MAX_ATTRIB_STACK_DEPTH)
       return;
@@ -619,6 +639,8 @@ _mesa_glthread_PopAttrib(struct gl_context *ctx)
 {
    if (ctx->GLThread.ListMode == GL_COMPILE)
       return;
+
+   _mesa_glthread_modelview_not_inside_begin_end(ctx);
 
    if (ctx->GLThread.AttribStackDepth == 0)
       return;
@@ -671,9 +693,109 @@ is_matrix_stack_full(struct gl_context *ctx, gl_matrix_index idx)
    return false;
 }
 
+void _mesa_glthread_modelview_do_load(struct gl_context *ctx, const GLfloat *m);
+void _mesa_glthread_modelview_do_multiply(struct gl_context *ctx, const GLfloat *m);
+void _mesa_glthread_modelview_do_rotate(struct gl_context *ctx, GLfloat angle,
+                                        GLfloat x, GLfloat y, GLfloat z);
+void _mesa_glthread_modelview_do_scale(struct gl_context *ctx, GLfloat x,
+                                       GLfloat y, GLfloat z);
+void _mesa_glthread_modelview_do_translate(struct gl_context *ctx, GLfloat x,
+                                           GLfloat y, GLfloat z);
+
+/* None of the modelview matrices is known any more. */
+static inline void
+_mesa_glthread_modelview_lost(struct gl_context *ctx)
+{
+   ctx->GLThread.ModelviewKnown = 0;
+}
+
+/* Whether a call that changes the current matrix changes one that is
+ * followed. One that a display list only takes in does not, and one between
+ * glBegin and glEnd should not: this thread may be wrong about being there
+ * (glBegin of a mode the context refuses), so nothing is followed after it.
+ */
+static inline bool
+_mesa_glthread_modelview_is_current(struct gl_context *ctx)
+{
+   if (likely(!ctx->GLThread.ModelviewFollowed) ||
+       ctx->GLThread.MatrixIndex != M_MODELVIEW ||
+       ctx->GLThread.ListMode == GL_COMPILE)
+      return false;
+
+   _mesa_glthread_modelview_not_inside_begin_end(ctx);
+   return ctx->GLThread.ModelviewFollowed;
+}
+
+/* The identity without m. */
+static inline void
+_mesa_glthread_modelview_load(struct gl_context *ctx, const GLfloat *m)
+{
+   if (_mesa_glthread_modelview_is_current(ctx))
+      _mesa_glthread_modelview_do_load(ctx, m);
+}
+
+static inline void
+_mesa_glthread_modelview_multiply(struct gl_context *ctx, const GLfloat *m)
+{
+   if (_mesa_glthread_modelview_is_current(ctx))
+      _mesa_glthread_modelview_do_multiply(ctx, m);
+}
+
+static inline void
+_mesa_glthread_modelview_rotate(struct gl_context *ctx, GLfloat angle,
+                                GLfloat x, GLfloat y, GLfloat z)
+{
+   if (_mesa_glthread_modelview_is_current(ctx))
+      _mesa_glthread_modelview_do_rotate(ctx, angle, x, y, z);
+}
+
+static inline void
+_mesa_glthread_modelview_scale(struct gl_context *ctx, GLfloat x, GLfloat y,
+                               GLfloat z)
+{
+   if (_mesa_glthread_modelview_is_current(ctx))
+      _mesa_glthread_modelview_do_scale(ctx, x, y, z);
+}
+
+static inline void
+_mesa_glthread_modelview_translate(struct gl_context *ctx, GLfloat x,
+                                   GLfloat y, GLfloat z)
+{
+   if (_mesa_glthread_modelview_is_current(ctx))
+      _mesa_glthread_modelview_do_translate(ctx, x, y, z);
+}
+
+/* The current matrix changes in a way that is not followed. */
+static inline void
+_mesa_glthread_modelview_changed(struct gl_context *ctx)
+{
+   if (_mesa_glthread_modelview_is_current(ctx))
+      ctx->GLThread.ModelviewKnown &=
+         ~BITFIELD_BIT(ctx->GLThread.MatrixStackDepth[M_MODELVIEW]);
+}
+
+/* After glPushMatrix: the new top is a copy. */
+static inline void
+_mesa_glthread_modelview_pushed(struct gl_context *ctx)
+{
+   if (!ctx->GLThread.ModelviewFollowed)
+      return;
+
+   const int depth = ctx->GLThread.MatrixStackDepth[M_MODELVIEW];
+
+   if (ctx->GLThread.ModelviewKnown & BITFIELD_BIT(depth - 1)) {
+      ctx->GLThread.Modelview[depth] = ctx->GLThread.Modelview[depth - 1];
+      ctx->GLThread.ModelviewKnown |= BITFIELD_BIT(depth);
+   } else {
+      ctx->GLThread.ModelviewKnown &= ~BITFIELD_BIT(depth);
+   }
+}
+
 static inline void
 _mesa_glthread_MatrixPushEXT(struct gl_context *ctx, GLenum matrixMode)
 {
+   _mesa_glthread_modelview_lost(ctx);
+
    if (ctx->GLThread.ListMode == GL_COMPILE)
       return;
 
@@ -686,6 +808,8 @@ _mesa_glthread_MatrixPushEXT(struct gl_context *ctx, GLenum matrixMode)
 static inline void
 _mesa_glthread_MatrixPopEXT(struct gl_context *ctx, GLenum matrixMode)
 {
+   _mesa_glthread_modelview_lost(ctx);
+
    if (ctx->GLThread.ListMode == GL_COMPILE)
       return;
 
@@ -701,6 +825,8 @@ _mesa_glthread_ActiveTexture(struct gl_context *ctx, GLenum texture)
    if (ctx->GLThread.ListMode == GL_COMPILE)
       return;
 
+   _mesa_glthread_modelview_not_inside_begin_end(ctx);
+
    ctx->GLThread.ActiveTexture = texture - GL_TEXTURE0;
    if (ctx->GLThread.MatrixMode == GL_TEXTURE)
       ctx->GLThread.MatrixIndex = _mesa_get_matrix_index(ctx, texture);
@@ -712,10 +838,14 @@ _mesa_glthread_PushMatrix(struct gl_context *ctx)
    if (ctx->GLThread.ListMode == GL_COMPILE)
       return;
 
+   _mesa_glthread_modelview_not_inside_begin_end(ctx);
+
    if (is_matrix_stack_full(ctx, ctx->GLThread.MatrixIndex))
       return;
 
    ctx->GLThread.MatrixStackDepth[ctx->GLThread.MatrixIndex]++;
+   if (ctx->GLThread.MatrixIndex == M_MODELVIEW)
+      _mesa_glthread_modelview_pushed(ctx);
 }
 
 static inline void
@@ -723,6 +853,8 @@ _mesa_glthread_PopMatrix(struct gl_context *ctx)
 {
    if (ctx->GLThread.ListMode == GL_COMPILE)
       return;
+
+   _mesa_glthread_modelview_not_inside_begin_end(ctx);
 
    if (ctx->GLThread.MatrixStackDepth[ctx->GLThread.MatrixIndex] == 0)
       return;
@@ -735,6 +867,14 @@ _mesa_glthread_MatrixMode(struct gl_context *ctx, GLenum mode)
 {
    if (ctx->GLThread.ListMode == GL_COMPILE)
       return;
+
+   _mesa_glthread_modelview_not_inside_begin_end(ctx);
+
+   /* The context may refuse any other. */
+   if (mode != GL_MODELVIEW && mode != GL_PROJECTION &&
+       (mode != GL_TEXTURE ||
+        ctx->GLThread.ActiveTexture >= MAX_TEXTURE_COORD_UNITS))
+      _mesa_glthread_modelview_give_up(ctx);
 
    ctx->GLThread.MatrixIndex = _mesa_get_matrix_index(ctx, mode);
    ctx->GLThread.MatrixMode = MIN2(mode, 0xffff);
@@ -788,6 +928,9 @@ _mesa_glthread_CallList(struct gl_context *ctx, GLuint list)
    if (ctx->GLThread.ListMode == GL_COMPILE)
       return;
 
+   /* The list may change them, at any depth. */
+   _mesa_glthread_modelview_lost(ctx);
+
    /* Wait for all glEndList and glDeleteLists calls to finish to ensure that
     * all display lists are up to date and the driver thread is not
     * modifiying them. We will be executing them in the application thread.
@@ -812,6 +955,9 @@ _mesa_glthread_CallLists(struct gl_context *ctx, GLsizei n, GLenum type,
 {
    if (ctx->GLThread.ListMode == GL_COMPILE)
       return;
+
+   /* The list may change them, at any depth. */
+   _mesa_glthread_modelview_lost(ctx);
 
    if (n <= 0 || !lists)
       return;
@@ -907,6 +1053,11 @@ _mesa_glthread_CallLists(struct gl_context *ctx, GLsizei n, GLenum type,
 static inline void
 _mesa_glthread_NewList(struct gl_context *ctx, GLuint list, GLenum mode)
 {
+   /* An error for the context: no list is begun. */
+   if (!list || (mode != GL_COMPILE && mode != GL_COMPILE_AND_EXECUTE))
+      _mesa_glthread_modelview_give_up(ctx);
+   _mesa_glthread_modelview_not_inside_begin_end(ctx);
+
    if (!ctx->GLThread.ListMode)
       ctx->GLThread.ListMode = MIN2(mode, 0xffff);
 }
@@ -916,6 +1067,11 @@ _mesa_glthread_EndList(struct gl_context *ctx)
 {
    if (!ctx->GLThread.ListMode)
       return;
+
+   /* A list with a glBegin and no glEnd: where the context is after calling
+    * it is not known here.
+    */
+   _mesa_glthread_modelview_not_inside_begin_end(ctx);
 
    ctx->GLThread.ListMode = 0;
 

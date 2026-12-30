@@ -135,4 +135,143 @@ sync:
    CALL_GetIntegerv(ctx->Dispatch.Current, (pname, p));
 }
 
-/* TODO: Implement glGetBooleanv, glGetFloatv, etc. if needed */
+uint32_t
+_mesa_unmarshal_GetFloatv(struct gl_context *ctx,
+                          const struct marshal_cmd_GetFloatv *restrict cmd)
+{
+   UNREACHABLE("never executed");
+   return 0;
+}
+
+void GLAPIENTRY
+_mesa_marshal_GetFloatv(GLenum pname, GLfloat *p)
+{
+   GET_CURRENT_CONTEXT(ctx);
+   struct glthread_state *glthread = &ctx->GLThread;
+   const int depth = glthread->MatrixStackDepth[M_MODELVIEW];
+   const bool modelview = pname == GL_MODELVIEW_MATRIX && p &&
+                          ctx->API == API_OPENGL_COMPAT &&
+                          !glthread->ModelviewGivenUp &&
+                          !glthread->AsyncGetDisabled &&
+                          !glthread->inside_begin_end;
+
+   if (modelview && glthread->ModelviewFollowed &&
+       glthread->ModelviewKnown & BITFIELD_BIT(depth)) {
+      memcpy(p, glthread->Modelview[depth].m, 16 * sizeof(GLfloat));
+      return;
+   }
+
+   _mesa_glthread_finish_before(ctx, "GetFloatv");
+   CALL_GetFloatv(ctx->Dispatch.Current, (pname, p));
+
+   /* The next one is answered from here. */
+   if (modelview) {
+      if (!glthread->ModelviewFollowed) {
+         glthread->ModelviewFollowed = true;
+         glthread->ModelviewKnown = 0;
+      }
+      _math_matrix_loadf(&glthread->Modelview[depth], p);
+      glthread->ModelviewKnown |= BITFIELD_BIT(depth);
+   }
+}
+
+uint32_t
+_mesa_unmarshal_GetError(struct gl_context *ctx,
+                         const struct marshal_cmd_GetError *restrict cmd)
+{
+   UNREACHABLE("never executed");
+   return 0;
+}
+
+/* Quake 2's engine asks at the end of every frame, only to print what it is
+ * told, and waited here for the whole frame to be run. A program that asks
+ * once a frame, and has been told of no error for GLTHREAD_ERROR_FREE_FRAMES
+ * of them, is told what is known by now: an error in what has not been run
+ * yet is what a later frame's call returns. After a call an answer may be
+ * wanted about at once (_mesa_glthread_note_probed), or a second one in a
+ * frame, it waits as ever.
+ */
+GLenum GLAPIENTRY
+_mesa_marshal_GetError(void)
+{
+   GET_CURRENT_CONTEXT(ctx);
+   struct glthread_state *glthread = &ctx->GLThread;
+   const bool first = !glthread->ErrorCalls++;
+
+   if (first && !glthread->ErrorProbed && !glthread->AsyncGetDisabled &&
+       !glthread->inside_begin_end &&
+       glthread->ErrorFreeFrames >= GLTHREAD_ERROR_FREE_FRAMES &&
+       p_atomic_read_relaxed(&ctx->ErrorValue) == GL_NO_ERROR)
+      return GL_NO_ERROR;
+
+   _mesa_glthread_finish_before(ctx, "GetError");
+   const GLenum error = CALL_GetError(ctx->Dispatch.Current, ());
+
+   glthread->ErrorProbed = false;
+   if (error != GL_NO_ERROR || !first)
+      glthread->ErrorFreeFrames = 0;
+   return error;
+}
+
+/* What matrix.c does to the context's matrix. */
+static GLmatrix *
+known_modelview(struct gl_context *ctx)
+{
+   const int depth = ctx->GLThread.MatrixStackDepth[M_MODELVIEW];
+
+   return ctx->GLThread.ModelviewKnown & BITFIELD_BIT(depth) ?
+          &ctx->GLThread.Modelview[depth] : NULL;
+}
+
+void
+_mesa_glthread_modelview_do_load(struct gl_context *ctx, const GLfloat *m)
+{
+   const int depth = ctx->GLThread.MatrixStackDepth[M_MODELVIEW];
+
+   if (m)
+      _math_matrix_loadf(&ctx->GLThread.Modelview[depth], m);
+   else
+      _math_matrix_set_identity(&ctx->GLThread.Modelview[depth]);
+   ctx->GLThread.ModelviewKnown |= BITFIELD_BIT(depth);
+}
+
+void
+_mesa_glthread_modelview_do_multiply(struct gl_context *ctx, const GLfloat *m)
+{
+   GLmatrix *top = known_modelview(ctx);
+
+   if (top && m)
+      _math_matrix_mul_floats(top, m);
+}
+
+void
+_mesa_glthread_modelview_do_rotate(struct gl_context *ctx, GLfloat angle,
+                                   GLfloat x, GLfloat y, GLfloat z)
+{
+   GLmatrix *top = known_modelview(ctx);
+
+   if (top && angle != 0.0F)
+      _math_matrix_rotate(top, angle, x, y, z);
+}
+
+void
+_mesa_glthread_modelview_do_scale(struct gl_context *ctx, GLfloat x,
+                                  GLfloat y, GLfloat z)
+{
+   GLmatrix *top = known_modelview(ctx);
+
+   if (top)
+      _math_matrix_scale(top, x, y, z);
+}
+
+void
+_mesa_glthread_modelview_do_translate(struct gl_context *ctx, GLfloat x,
+                                      GLfloat y, GLfloat z)
+{
+   GLmatrix *top = known_modelview(ctx);
+
+   if (top)
+      _math_matrix_translate(top, x, y, z);
+}
+
+/* TODO: Implement glGetBooleanv etc. if needed */
