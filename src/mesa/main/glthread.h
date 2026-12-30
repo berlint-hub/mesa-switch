@@ -64,6 +64,7 @@
 #include "compiler/shader_enums.h"
 #include "main/config.h"
 #include "main/hash.h"
+#include "math/m_matrix.h"
 #include "util/glheader.h"
 
 #ifdef __cplusplus
@@ -212,6 +213,9 @@ typedef enum {
    M_NUM_MATRIX_STACKS,
 } gl_matrix_index;
 
+/** The frames without an error after which glGetError does not wait. */
+#define GLTHREAD_ERROR_FREE_FRAMES 60
+
 struct glthread_state
 {
    /** Multithreaded queue. */
@@ -335,6 +339,29 @@ struct glthread_state
    int AttribStackDepth;
    int MatrixStackDepth[M_NUM_MATRIX_STACKS];
 
+   /** The modelview matrices, for a program that reads the one on top
+    * (glGetFloatv with GL_MODELVIEW_MATRIX, glthread_get.c): Quake 2's engine
+    * does once a frame and waited for this thread there. Followed from the
+    * first such call on, with the functions the context's own go through.
+    * Given up for good at a call this thread's MatrixMode, MatrixStackDepth
+    * and ListMode take in another way than the context does: an error of the
+    * program's, such as one of the matrix stack between glBegin and glEnd.
+    */
+   bool ModelviewFollowed;
+   bool ModelviewGivenUp;
+   uint32_t ModelviewKnown; /**< bit i: Modelview[i] is what the context has */
+   GLmatrix Modelview[MAX_MODELVIEW_STACK_DEPTH];
+
+   /** glGetError answered without waiting for this thread (glthread_get.c),
+    * for a program that asks once a frame and has long been told of none.
+    */
+   bool ErrorProbed;         /**< a call whose error may be what is asked for */
+   unsigned ErrorCalls;      /**< glGetError calls in this frame */
+   unsigned ErrorFreeFrames; /**< in a row: frames with one that said none */
+
+   /** MESA_GLTHREAD_ASYNC_GET=false: glGetError and glGetFloatv always wait. */
+   bool AsyncGetDisabled;
+
    /** Enable states. */
    bool Blend;
    bool DepthTest;
@@ -388,6 +415,7 @@ bool _mesa_glthread_flush_and_call(struct gl_context *ctx,
                                    void *data);
 void _mesa_glthread_finish(struct gl_context *ctx);
 void _mesa_glthread_finish_before(struct gl_context *ctx, const char *func);
+void _mesa_glthread_end_frame(struct gl_context *ctx);
 bool _mesa_glthread_invalidate_zsbuf(struct gl_context *ctx);
 void _mesa_glthread_release_upload_buffer(struct gl_context *ctx, bool async_release);
 void _mesa_glthread_upload(struct gl_context *ctx, const void *data,

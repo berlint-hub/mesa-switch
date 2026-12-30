@@ -18,65 +18,77 @@
 
    <!-- GL1.0 extras -->
 
-   <function name="MatrixLoadfEXT" deprecated="3.1" offset="assign" exec="dlist">
+   <function name="MatrixLoadfEXT" deprecated="3.1" offset="assign" exec="dlist"
+             marshal_call_after="_mesa_glthread_modelview_lost(ctx);">
       <param name="matrixMode" type="GLenum" />
       <param name="m" type="const GLfloat *" count="16"/>
    </function>
-   <function name="MatrixLoaddEXT" deprecated="3.1" offset="assign" exec="dlist">
+   <function name="MatrixLoaddEXT" deprecated="3.1" offset="assign" exec="dlist"
+             marshal_call_after="_mesa_glthread_modelview_lost(ctx);">
       <param name="matrixMode" type="GLenum" />
       <param name="m" type="const GLdouble *" count="16"/>
    </function>
    <function name="MatrixMultfEXT" deprecated="3.1" offset="assign" exec="dlist"
-             marshal_call_before="if (_mesa_matrix_is_identity(m)) return;">
+             marshal_call_before="if (_mesa_matrix_is_identity(m)) return;"
+             marshal_call_after="_mesa_glthread_modelview_lost(ctx);">
       <param name="matrixMode" type="GLenum" />
       <param name="m" type="const GLfloat *" count="16"/>
    </function>
-   <function name="MatrixMultdEXT" deprecated="3.1" offset="assign" exec="dlist">
+   <function name="MatrixMultdEXT" deprecated="3.1" offset="assign" exec="dlist"
+             marshal_call_after="_mesa_glthread_modelview_lost(ctx);">
       <param name="matrixMode" type="GLenum" />
       <param name="m" type="const GLdouble *" count="16"/>
    </function>
-   <function name="MatrixLoadIdentityEXT" deprecated="3.1" offset="assign" exec="dlist">
+   <function name="MatrixLoadIdentityEXT" deprecated="3.1" offset="assign" exec="dlist"
+             marshal_call_after="_mesa_glthread_modelview_lost(ctx);">
       <param name="matrixMode" type="GLenum" />
    </function>
-   <function name="MatrixRotatefEXT" deprecated="3.1" offset="assign" exec="dlist">
+   <function name="MatrixRotatefEXT" deprecated="3.1" offset="assign" exec="dlist"
+             marshal_call_after="_mesa_glthread_modelview_lost(ctx);">
       <param name="matrixMode" type="GLenum" />
       <param name="angle" type="GLfloat" />
       <param name="x" type="GLfloat" />
       <param name="y" type="GLfloat" />
       <param name="z" type="GLfloat" />
    </function>
-   <function name="MatrixRotatedEXT" deprecated="3.1" offset="assign" exec="dlist">
+   <function name="MatrixRotatedEXT" deprecated="3.1" offset="assign" exec="dlist"
+             marshal_call_after="_mesa_glthread_modelview_lost(ctx);">
       <param name="matrixMode" type="GLenum" />
       <param name="angle" type="GLdouble" />
       <param name="x" type="GLdouble" />
       <param name="y" type="GLdouble" />
       <param name="z" type="GLdouble" />
    </function>
-   <function name="MatrixScalefEXT" deprecated="3.1" offset="assign" exec="dlist">
+   <function name="MatrixScalefEXT" deprecated="3.1" offset="assign" exec="dlist"
+             marshal_call_after="_mesa_glthread_modelview_lost(ctx);">
       <param name="matrixMode" type="GLenum" />
       <param name="x" type="GLfloat" />
       <param name="y" type="GLfloat" />
       <param name="z" type="GLfloat" />
    </function>
-   <function name="MatrixScaledEXT" deprecated="3.1" offset="assign" exec="dlist">
+   <function name="MatrixScaledEXT" deprecated="3.1" offset="assign" exec="dlist"
+             marshal_call_after="_mesa_glthread_modelview_lost(ctx);">
       <param name="matrixMode" type="GLenum" />
       <param name="x" type="GLdouble" />
       <param name="y" type="GLdouble" />
       <param name="z" type="GLdouble" />
    </function>
-   <function name="MatrixTranslatefEXT" deprecated="3.1" offset="assign" exec="dlist">
+   <function name="MatrixTranslatefEXT" deprecated="3.1" offset="assign" exec="dlist"
+             marshal_call_after="_mesa_glthread_modelview_lost(ctx);">
       <param name="matrixMode" type="GLenum" />
       <param name="x" type="GLfloat" />
       <param name="y" type="GLfloat" />
       <param name="z" type="GLfloat" />
    </function>
-   <function name="MatrixTranslatedEXT" deprecated="3.1" offset="assign" exec="dlist">
+   <function name="MatrixTranslatedEXT" deprecated="3.1" offset="assign" exec="dlist"
+             marshal_call_after="_mesa_glthread_modelview_lost(ctx);">
       <param name="matrixMode" type="GLenum" />
       <param name="x" type="GLdouble" />
       <param name="y" type="GLdouble" />
       <param name="z" type="GLdouble" />
    </function>
-   <function name="MatrixOrthoEXT" deprecated="3.1" offset="assign" exec="dlist">
+   <function name="MatrixOrthoEXT" deprecated="3.1" offset="assign" exec="dlist"
+             marshal_call_after="_mesa_glthread_modelview_lost(ctx);">
       <param name="matrixMode" type="GLenum" />
       <param name="l" type="GLdouble" />
       <param name="r" type="GLdouble" />
@@ -85,7 +97,8 @@
       <param name="n" type="GLdouble" />
       <param name="f" type="GLdouble" />
    </function>
-   <function name="MatrixFrustumEXT" deprecated="3.1" offset="assign" exec="dlist">
+   <function name="MatrixFrustumEXT" deprecated="3.1" offset="assign" exec="dlist"
+             marshal_call_after="_mesa_glthread_modelview_lost(ctx);">
       <param name="matrixMode" type="GLenum" />
       <param name="l" type="GLdouble" />
       <param name="r" type="GLdouble" />
@@ -687,22 +700,26 @@
 
    <!-- OpenGL 1.3 -->
 
-   <function name="MatrixLoadTransposefEXT" deprecated="3.1" offset="assign" exec="dlist">
+   <function name="MatrixLoadTransposefEXT" deprecated="3.1" offset="assign" exec="dlist"
+             marshal_call_after="_mesa_glthread_modelview_lost(ctx);">
       <param name="matrixMode" type="GLenum" />
       <param name="m" type="const GLfloat *" count="16"/>
    </function>
 
-   <function name="MatrixLoadTransposedEXT" deprecated="3.1" offset="assign" exec="dlist">
+   <function name="MatrixLoadTransposedEXT" deprecated="3.1" offset="assign" exec="dlist"
+             marshal_call_after="_mesa_glthread_modelview_lost(ctx);">
       <param name="matrixMode" type="GLenum" />
       <param name="m" type="const GLdouble *" count="16"/>
    </function>
 
-   <function name="MatrixMultTransposefEXT" deprecated="3.1" offset="assign" exec="dlist">
+   <function name="MatrixMultTransposefEXT" deprecated="3.1" offset="assign" exec="dlist"
+             marshal_call_after="_mesa_glthread_modelview_lost(ctx);">
       <param name="matrixMode" type="GLenum" />
       <param name="m" type="const GLfloat *" count="16"/>
    </function>
 
-   <function name="MatrixMultTransposedEXT" deprecated="3.1" offset="assign" exec="dlist">
+   <function name="MatrixMultTransposedEXT" deprecated="3.1" offset="assign" exec="dlist"
+             marshal_call_after="_mesa_glthread_modelview_lost(ctx);">
       <param name="matrixMode" type="GLenum" />
       <param name="m" type="const GLdouble *" count="16"/>
     </function>

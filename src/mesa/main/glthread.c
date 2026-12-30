@@ -466,6 +466,14 @@ void _mesa_glthread_enable(struct gl_context *ctx)
       return;
 
    ctx->GLThread.enabled = true;
+   ctx->GLThread.ModelviewFollowed = false;
+   ctx->GLThread.ModelviewGivenUp = false;
+   ctx->GLThread.ErrorProbed = false;
+   ctx->GLThread.ErrorCalls = 0;
+   ctx->GLThread.ErrorFreeFrames = 0;
+   ctx->GLThread.AsyncGetDisabled =
+      !debug_get_bool_option("MESA_GLTHREAD_ASYNC_GET", true);
+   ctx->GLThread.ModelviewKnown = 0;
    ctx->GLApi = ctx->MarshalExec;
 
    /* glthread takes over all thread scheduling. */
@@ -622,6 +630,7 @@ _mesa_glthread_flush_and_call(struct gl_context *ctx,
        u_thread_is_self(glthread->queue.threads[0]))
       return false;
 
+   _mesa_glthread_end_frame(ctx);
    glthread->next_batch->after = func;
    glthread->next_batch->after_data = data;
    glthread_submit_batch(ctx);
@@ -692,9 +701,47 @@ _mesa_glthread_finish(struct gl_context *ctx)
       p_atomic_inc(&glthread->stats.num_syncs);
 }
 
+/* A call that waits for this thread and that a program may ask glGetError
+ * about right after: whether a texture or a buffer had the memory, whether a
+ * shader or a program was taken. The ones a frame is made of are not.
+ */
+static void
+_mesa_glthread_note_probed(struct gl_context *ctx, const char *func)
+{
+   static const char *const plain[] = {
+      "Get", "Is", "Draw", "MultiDraw", "ArrayElement", "TexSubImage",
+      "CompressedTexSubImage", "ReadPixels", "Bitmap", "Uniform", "Finish",
+      "GenTextures", "DeleteTextures", "PrioritizeTextures",
+      "AreTexturesResident",
+   };
+
+   if (ctx->GLThread.ErrorProbed || !ctx->GLThread.ErrorFreeFrames)
+      return;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(plain); i++) {
+      if (!strncmp(func, plain[i], strlen(plain[i])))
+         return;
+   }
+   ctx->GLThread.ErrorProbed = true;
+}
+
+/* The program's thread ends a frame. */
+void
+_mesa_glthread_end_frame(struct gl_context *ctx)
+{
+   struct glthread_state *glthread = &ctx->GLThread;
+
+   if (glthread->ErrorCalls != 1)
+      glthread->ErrorFreeFrames = 0;
+   else if (glthread->ErrorFreeFrames < GLTHREAD_ERROR_FREE_FRAMES)
+      glthread->ErrorFreeFrames++;
+   glthread->ErrorCalls = 0;
+}
+
 void
 _mesa_glthread_finish_before(struct gl_context *ctx, const char *func)
 {
+   _mesa_glthread_note_probed(ctx, func);
    _mesa_glthread_finish(ctx);
 
    /* Uncomment this if you want to know where glthread syncs. */
