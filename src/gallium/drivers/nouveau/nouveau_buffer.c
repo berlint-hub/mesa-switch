@@ -490,7 +490,14 @@ nouveau_buffer_transfer_map(struct pipe_context *pipe,
          }
       }
 
-      ret = BO_MAP(nv->screen, buf->bo, NOUVEAU_BO_WR, nv->client);
+      /* Unsynchronized, so without an access to wait for. The buffer is a
+       * part of a slab BO shared with other buffers: asking for write access
+       * kicked the pushbuf and waited, on the program's thread, until the GPU
+       * was done with all of them. The part itself is not in use, it was
+       * freed by the fence of its last use, and uncached storage needs no
+       * cache maintenance here.
+       */
+      ret = BO_MAP(nv->screen, buf->bo, 0, nv->client);
       if (ret) {
          *ptransfer = NULL;
          FREE(tx);

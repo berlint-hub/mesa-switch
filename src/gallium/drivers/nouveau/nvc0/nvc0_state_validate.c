@@ -961,9 +961,13 @@ nvc0_state_validate(struct nvc0_context *nvc0, uint32_t mask,
          }
       }
       *dirty &= ~state_mask;
-
-      nvc0_bufctx_fence(nvc0, bufctx, false);
    }
+
+   /* Also when nothing else changed: a draw's new index buffer is on the
+    * list too, and without the fence its memory could be given to another
+    * buffer while the GPU still reads it.
+    */
+   nvc0_bufctx_fence(nvc0, bufctx, false);
 
    nouveau_pushbuf_bufctx(nvc0->base.pushbuf, bufctx);
 #ifdef __SWITCH__
