@@ -353,11 +353,11 @@ struct glthread_state
    GLmatrix Modelview[MAX_MODELVIEW_STACK_DEPTH];
 
    /** glGetError answered without waiting for this thread (glthread_get.c),
-    * for a program that asks once a frame and has long been told of none.
+    * for a program that asks in every frame and has long been told of none.
     */
    bool ErrorProbed;         /**< a call whose error may be what is asked for */
    unsigned ErrorCalls;      /**< glGetError calls in this frame */
-   unsigned ErrorFreeFrames; /**< in a row: frames with one that said none */
+   unsigned ErrorFreeFrames; /**< in a row: frames with some, all said none */
 
    /** MESA_GLTHREAD_ASYNC_GET=false: glGetError and glGetFloatv always wait. */
    bool AsyncGetDisabled;

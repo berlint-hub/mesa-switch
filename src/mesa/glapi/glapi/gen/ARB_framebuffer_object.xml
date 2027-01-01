@@ -164,7 +164,8 @@
 	<glx vendorpriv="1423" always_array="true"/>
     </function>
 
-    <function name="RenderbufferStorage" es2="2.0">
+    <function name="RenderbufferStorage" es2="2.0"
+              marshal_call_after="ctx->GLThread.ErrorProbed = true;">
         <param name="target" type="GLenum"/>
         <param name="internalformat" type="GLenum"/>
         <param name="width" type="GLsizei"/>
@@ -180,7 +181,8 @@
     As such, the entrypoint will be noop, and calling it will do nothing.
     Workaround that by loosening the version to 2.0.
  -->
-    <function name="RenderbufferStorageMultisample" es2="2.0">
+    <function name="RenderbufferStorageMultisample" es2="2.0"
+              marshal_call_after="ctx->GLThread.ErrorProbed = true;">
         <param name="target" type="GLenum"/>
         <param name="samples" type="GLsizei"/>
         <param name="internalformat" type="GLenum"/>

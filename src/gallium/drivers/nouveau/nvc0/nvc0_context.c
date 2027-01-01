@@ -453,6 +453,33 @@ nvc0_default_kick_notify(struct nouveau_context *context)
    return true;
 }
 
+#ifdef __SWITCH__
+/* The caches are also invalidated where a submission begins, which hides that
+ * they have to be in the middle of one as soon as there are few of them.
+ */
+static void
+nvc0_buffer_written(struct nouveau_context *ctx, struct nv04_resource *res)
+{
+   struct nvc0_context *nvc0 = nvc0_context(&ctx->pipe);
+
+   for (unsigned s = 0; s < 5; ++s) {
+      if (res->cb_bindings[s])
+         nvc0->cb_dirty = true;
+   }
+   if (res->cb_bindings[5])
+      nvc0->dirty_cp |= NVC0_NEW_CP_CONSTBUF;
+
+   if (res->base.bind & (PIPE_BIND_SHADER_BUFFER | PIPE_BIND_SHADER_IMAGE))
+      nvc0->cb_dirty = true;
+
+   /* Validation flushes the entries of textures that were written. */
+   if (res->status & NOUVEAU_BUFFER_STATUS_TEXTURE) {
+      nvc0->dirty_3d |= NVC0_NEW_3D_TEXTURES;
+      nvc0->dirty_cp |= NVC0_NEW_CP_TEXTURES;
+   }
+}
+#endif
+
 static int
 nvc0_invalidate_resource_storage(struct nouveau_context *ctx,
                                  struct pipe_resource *res,
@@ -673,6 +700,9 @@ nvc0_create(struct pipe_screen *pscreen, void *priv, unsigned ctxflags)
 #endif
 
    nvc0->base.invalidate_resource_storage = nvc0_invalidate_resource_storage;
+#ifdef __SWITCH__
+   nvc0->base.buffer_written = nvc0_buffer_written;
+#endif
 
    pipe->create_video_codec = nvc0_create_decoder;
    pipe->create_video_buffer = nvc0_video_buffer_create;

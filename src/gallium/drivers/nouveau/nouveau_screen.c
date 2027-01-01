@@ -449,6 +449,13 @@ nouveau_pushbuf_native_cb(struct nouveau_pushbuf *push,
          break;
    }
 
+   /* Only the last one: an earlier fence of the batch can have gone to the GPU
+    * with an earlier submission already, when there was no room for all of it.
+    */
+   fence_list->submissions++;
+   if (!boundary->submission)
+      boundary->submission = fence_list->submissions;
+
    if (fence_list->perf_enabled) {
       const uint64_t elapsed_ns = os_time_get_nano() - start_ns;
       fence_list->native_assign_calls++;
@@ -787,6 +794,13 @@ nouveau_screen_init(struct nouveau_screen *screen, struct nouveau_device *dev)
    screen->mm_GART = nouveau_mm_create(dev, gart_domain, &mm_config);
    screen->mm_VRAM = nouveau_mm_create(dev, NOUVEAU_BO_VRAM, &mm_config);
 #ifdef __SWITCH__
+   /* With uncached slabs a buffer needs no more than its own fences, like on
+    * any other system.
+    */
+   screen->buffer_own_fences = cpu_uncached_gart && screen->mm_GART &&
+      debug_get_bool_option("NOUVEAU_SWITCH_BUFFER_FENCES", true);
+   if (screen->buffer_own_fences)
+      nouveau_mm_set_write_back(screen->mm_GART, &screen->fence.submissions);
    /* Write-only staging copies of textures, always CPU-uncached: nothing reads
     * them back. Loading a level needs many at once and playing it few.
     */

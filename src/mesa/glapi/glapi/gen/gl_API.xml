@@ -2170,7 +2170,8 @@
     </function>
 
     <function name="TexImage1D" no_error="true" exec="dlist"
-              marshal="async" marshal_sync="!_mesa_glthread_has_unpack_buffer(ctx)">
+              marshal="async" marshal_sync="!_mesa_glthread_has_unpack_buffer(ctx)"
+              marshal_call_after="ctx->GLThread.ErrorProbed = true;">
         <param name="target" type="GLenum"/>
         <param name="level" type="GLint"/>
         <param name="internalformat" type="GLint"/>
@@ -2183,7 +2184,8 @@
     </function>
 
     <function name="TexImage2D" es1="1.0" es2="2.0" no_error="true" exec="dlist"
-              marshal="async" marshal_sync="!_mesa_glthread_has_unpack_buffer(ctx)">
+              marshal="async" marshal_sync="!_mesa_glthread_has_unpack_buffer(ctx)"
+              marshal_call_after="ctx->GLThread.ErrorProbed = true;">
         <param name="target" type="GLenum"/>
         <param name="level" type="GLint"/>
         <param name="internalformat" type="GLint"/>
@@ -3312,7 +3314,8 @@
         <glx rop="192"/>
     </function>
 
-    <function name="CopyTexImage1D" no_error="true" exec="dlist">
+    <function name="CopyTexImage1D" no_error="true" exec="dlist"
+              marshal_call_after="ctx->GLThread.ErrorProbed = true;">
         <param name="target" type="GLenum"/>
         <param name="level" type="GLint"/>
         <param name="internalformat" type="GLenum"/>
@@ -3323,7 +3326,8 @@
         <glx rop="4119"/>
     </function>
 
-    <function name="CopyTexImage2D" es1="1.0" es2="2.0" no_error="true" exec="dlist">
+    <function name="CopyTexImage2D" es1="1.0" es2="2.0" no_error="true" exec="dlist"
+              marshal_call_after="ctx->GLThread.ErrorProbed = true;">
         <param name="target" type="GLenum"/>
         <param name="level" type="GLint"/>
         <param name="internalformat" type="GLenum"/>
@@ -4074,7 +4078,8 @@
     </function>
 
     <function name="TexImage3D" es2="3.0" no_error="true" exec="dlist"
-              marshal="async" marshal_sync="!_mesa_glthread_has_unpack_buffer(ctx)">
+              marshal="async" marshal_sync="!_mesa_glthread_has_unpack_buffer(ctx)"
+              marshal_call_after="ctx->GLThread.ErrorProbed = true;">
         <param name="target" type="GLenum"/>
         <param name="level" type="GLint"/>
         <param name="internalformat" type="GLint"/>
@@ -4571,7 +4576,8 @@
     </function>
 
     <function name="CompressedTexImage3D" es2="3.0" no_error="true" exec="dlist"
-              marshal="async" marshal_sync="!_mesa_glthread_has_unpack_buffer(ctx)">
+              marshal="async" marshal_sync="!_mesa_glthread_has_unpack_buffer(ctx)"
+              marshal_call_after="ctx->GLThread.ErrorProbed = true;">
         <param name="target" type="GLenum"/>
         <param name="level" type="GLint"/>
         <param name="internalformat" type="GLenum"/>
@@ -4585,7 +4591,8 @@
     </function>
 
     <function name="CompressedTexImage2D" es1="1.0" es2="2.0" no_error="true" exec="dlist"
-              marshal="async" marshal_sync="!_mesa_glthread_has_unpack_buffer(ctx)">
+              marshal="async" marshal_sync="!_mesa_glthread_has_unpack_buffer(ctx)"
+              marshal_call_after="ctx->GLThread.ErrorProbed = true;">
         <param name="target" type="GLenum"/>
         <param name="level" type="GLint"/>
         <param name="internalformat" type="GLenum"/>
@@ -4598,7 +4605,8 @@
     </function>
 
     <function name="CompressedTexImage1D" no_error="true" exec="dlist"
-              marshal="async" marshal_sync="!_mesa_glthread_has_unpack_buffer(ctx)">
+              marshal="async" marshal_sync="!_mesa_glthread_has_unpack_buffer(ctx)"
+              marshal_call_after="ctx->GLThread.ErrorProbed = true;">
         <param name="target" type="GLenum"/>
         <param name="level" type="GLint"/>
         <param name="internalformat" type="GLenum"/>

@@ -318,6 +318,19 @@ BO_WAIT(struct nouveau_screen *screen, struct nouveau_bo *bo, uint32_t access, s
    return res;
 }
 
+#ifdef __SWITCH__
+static inline bool
+BO_BUSY(struct nouveau_screen *screen, struct nouveau_bo *bo, struct nouveau_client *client)
+{
+   nouveau_screen_submission_lock(screen);
+   simple_mtx_lock(&screen->fence.lock);
+   const bool busy = nouveau_switch_bo_busy(bo, client);
+   simple_mtx_unlock(&screen->fence.lock);
+   nouveau_screen_submission_unlock(screen);
+   return busy;
+}
+#endif
+
 #define NOUVEAU_RESOURCE_FLAG_LINEAR   (PIPE_RESOURCE_FLAG_DRV_PRIV << 0)
 #define NOUVEAU_RESOURCE_FLAG_DRV_PRIV (PIPE_RESOURCE_FLAG_DRV_PRIV << 1)
 

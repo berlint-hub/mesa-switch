@@ -7,7 +7,8 @@
 
 <category name="GL_ARB_texture_storage_multisample" number="141">
 
-   <function name="TexStorage2DMultisample" es2="3.1">
+   <function name="TexStorage2DMultisample" es2="3.1"
+             marshal_call_after="ctx->GLThread.ErrorProbed = true;">
       <param name="target" type="GLenum"/>
       <param name="samples" type="GLsizei"/>
       <param name="internalformat" type="GLenum"/>
@@ -16,7 +17,8 @@
       <param name="fixedsamplelocations" type="GLboolean"/>
    </function>
 
-   <function name="TexStorage3DMultisample" es2="3.2">
+   <function name="TexStorage3DMultisample" es2="3.2"
+             marshal_call_after="ctx->GLThread.ErrorProbed = true;">
       <param name="target" type="GLenum"/>
       <param name="samples" type="GLsizei"/>
       <param name="internalformat" type="GLenum"/>

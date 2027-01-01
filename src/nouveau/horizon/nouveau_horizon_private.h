@@ -20,10 +20,14 @@
 
 #define NOUVEAU_HORIZON_BIND_ALIGN_B 0x10000u
 #define NOUVEAU_HORIZON_WAIT_SLICE_COUNT 64u
+/* The last ones are for the waits that order the channels. With a single one
+ * a channel could not take its turn again before its previous one was done:
+ * two channels taking turns ran in lockstep with the GPU.
+ */
+#define NOUVEAU_HORIZON_ORDER_WAIT_SLICE_COUNT 8u
 #define NOUVEAU_HORIZON_CLIENT_WAIT_SLICE_COUNT \
-   (NOUVEAU_HORIZON_WAIT_SLICE_COUNT - 1u)
-#define NOUVEAU_HORIZON_ORDER_WAIT_SLICE \
-   (NOUVEAU_HORIZON_WAIT_SLICE_COUNT - 1u)
+   (NOUVEAU_HORIZON_WAIT_SLICE_COUNT - \
+    NOUVEAU_HORIZON_ORDER_WAIT_SLICE_COUNT)
 #define NOUVEAU_HORIZON_WAIT_SLICE_WORDS 128u
 #define NOUVEAU_HORIZON_BUILTIN_SIZE_B 0x10000u
 /* Native pre/post fences and the ring's empty slot. */
@@ -223,6 +227,10 @@ struct nouveau_horizon_channel {
    NvFence wait_slice_fences[NOUVEAU_HORIZON_WAIT_SLICE_COUNT];
    uint64_t pending_wait_slices;
    uint32_t next_wait_slice;
+   uint32_t next_order_slice;
+   /* The newest value of the channel's own syncpoint seen reached. */
+   uint32_t completed_value;
+   bool completed_value_valid;
 
    /* Keep accepted jobs below nvhost's finite in-flight submission budget.
     * Unlike the command GPFIFO, this ring tracks kernel-accepted batches and

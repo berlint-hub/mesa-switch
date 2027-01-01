@@ -28,6 +28,10 @@ struct nouveau_switch_object {
    struct nouveau_device *device;
 };
 
+/* What may wait for the GPU before it is really given back. */
+#define NOUVEAU_SWITCH_RETIRED_BO_BYTES (64ull << 20)
+#define NOUVEAU_SWITCH_RETIRED_BO_COUNT 256u
+
 #define NOUVEAU_SWITCH_BO_POOL_CHUNK_SIZE (16ull << 20)
 #define NOUVEAU_SWITCH_BO_POOL_MAX_ALLOCATION (1ull << 20)
 
@@ -65,10 +69,17 @@ struct nouveau_switch_completion_source {
    NvFence cached_producer_fence;
    NvFence cached_cpu_fence;
    bool cached_cpu_fence_valid;
+   /* The producer's newest submission that ends with its L2 cache written
+    * back, as every shown picture's does. It covers all the earlier ones.
+    */
+   NvFence producer_cpu_fence;
+   bool producer_cpu_fence_valid;
    enum nouveau_switch_completion_source_state state;
 };
 
 static void bo_destroy(struct nouveau_switch_bo *bo);
+static void device_reclaim_bos(struct nouveau_switch_device *device,
+                               bool wait);
 
 struct nouveau_switch_completion_source *
 nouveau_switch_completion_source_create(
@@ -146,6 +157,42 @@ nouveau_switch_completion_source_retire(
    simple_mtx_unlock(&source->lock);
 }
 
+void
+nouveau_switch_completion_source_note_cpu_fence(
+   struct nouveau_switch_completion_source *source, const NvFence *fence)
+{
+   if (!source || !fence || (int32_t)fence->id < 0)
+      return;
+
+   simple_mtx_lock(&source->lock);
+   source->producer_cpu_fence = *fence;
+   source->producer_cpu_fence_valid = true;
+   simple_mtx_unlock(&source->lock);
+}
+
+static bool
+completion_source_covers_locked(
+   const struct nouveau_switch_completion_source *source,
+   const NvFence *fence)
+{
+   return source->producer_cpu_fence_valid &&
+          source->producer_cpu_fence.id == fence->id &&
+          (int32_t)(source->producer_cpu_fence.value - fence->value) >= 0;
+}
+
+/* Whether the cache is written back without a submission made for it. */
+static bool
+completion_source_covers(struct nouveau_switch_completion_source *source,
+                         const NvFence *fence)
+{
+   simple_mtx_lock(&source->lock);
+   const bool covers =
+      source->state == NOUVEAU_SWITCH_COMPLETION_SOURCE_COMPLETE ||
+      completion_source_covers_locked(source, fence);
+   simple_mtx_unlock(&source->lock);
+   return covers;
+}
+
 int
 nouveau_switch_completion_source_upgrade_cpu_fence(
    struct nouveau_switch_completion_source *source,
@@ -166,6 +213,12 @@ nouveau_switch_completion_source_upgrade_cpu_fence(
        !source->channel || !source->device) {
       simple_mtx_unlock(&source->lock);
       return -EIO;
+   }
+
+   if (completion_source_covers_locked(source, physical_fence)) {
+      *fence_out = source->producer_cpu_fence;
+      simple_mtx_unlock(&source->lock);
+      return 0;
    }
 
    if (!source->sync_channel) {
@@ -301,6 +354,7 @@ switch_device_unref(struct nouveau_switch_device *device)
    }
 
    nouveau_horizon_device_put(device->hdev);
+   simple_mtx_destroy(&device->retired_lock);
    simple_mtx_destroy(&device->lock);
    free(device);
 }
@@ -363,6 +417,9 @@ device_wait_named_tombstone(struct nouveau_switch_device *device,
 {
    if (quarantined)
       return -EIO;
+
+   /* It may be one of those left for later. */
+   device_reclaim_bos(device, true);
 
    if ((int32_t)fence->id >= 0) {
       const struct nouveau_horizon_fence horizon_fence = {
@@ -581,6 +638,9 @@ nouveau_device_new(struct nouveau_object *parent, int32_t oclass,
    }
 
    simple_mtx_init(&device->lock, mtx_plain);
+   simple_mtx_init(&device->retired_lock, mtx_plain);
+   device->defer_bo_destroy =
+      debug_get_bool_option("NOUVEAU_SWITCH_DEFER_BO_DESTROY", true);
    p_atomic_set(&device->refcnt, 1);
    device->hdev = hdev;
    device->diagnostics_enabled = diagnostics_enabled;
@@ -613,6 +673,11 @@ nouveau_device_del(struct nouveau_device **pdev)
 
    struct nouveau_switch_device *device = nouveau_switch_device(*pdev);
    *pdev = NULL;
+   /* Each holds a reference to the device, and later ones have nobody left
+    * who would come back for them.
+    */
+   device->defer_bo_destroy = false;
+   device_reclaim_bos(device, true);
    switch_device_unref(device);
 }
 
@@ -998,15 +1063,12 @@ bo_init_public(struct nouveau_switch_bo *bo,
    bo->fence.id = NOUVEAU_HORIZON_INVALID_FENCE_ID;
 }
 
-int
-nouveau_bo_new(struct nouveau_device *device, uint32_t flags,
-               uint32_t align, uint64_t size,
-               union nouveau_bo_config *config,
-               struct nouveau_bo **out)
+static int
+bo_new(struct nouveau_device *device, uint32_t flags,
+       uint32_t align, uint64_t size,
+       union nouveau_bo_config *config,
+       struct nouveau_bo **out)
 {
-   if (!device || !out || size == 0)
-      return -EINVAL;
-
    struct nouveau_switch_device *switch_device =
       nouveau_switch_device(device);
    struct nouveau_switch_bo *bo = calloc(1, sizeof(*bo));
@@ -1067,6 +1129,29 @@ nouveau_bo_new(struct nouveau_device *device, uint32_t flags,
       device_register_bo(switch_device, bo);
    *out = &bo->base;
    return 0;
+}
+
+int
+nouveau_bo_new(struct nouveau_device *device, uint32_t flags,
+               uint32_t align, uint64_t size,
+               union nouveau_bo_config *config,
+               struct nouveau_bo **out)
+{
+   if (!device || !out || size == 0)
+      return -EINVAL;
+
+   int ret = bo_new(device, flags, align, size, config, out);
+   if (ret) {
+      struct nouveau_switch_device *switch_device =
+         nouveau_switch_device(device);
+
+      /* What is only waiting for the GPU may be all that is missing. */
+      if (p_atomic_read(&switch_device->retired_count)) {
+         device_reclaim_bos(switch_device, true);
+         ret = bo_new(device, flags, align, size, config, out);
+      }
+   }
+   return ret;
 }
 
 static int
@@ -1241,8 +1326,11 @@ nouveau_bo_name_get(struct nouveau_bo *bo, uint32_t *name)
    return *name != 0 ? 0 : -ENOMEM;
 }
 
+/* Without may_submit, work whose writes still are in the GPU's cache counts as
+ * not done instead of getting a submission that writes them back.
+ */
 static int
-bo_wait_fence(struct nouveau_switch_bo *bo, uint32_t access)
+bo_wait_fence(struct nouveau_switch_bo *bo, uint32_t access, bool may_submit)
 {
    const bool cpu_writes = access & NOUVEAU_BO_WR;
    const bool cpu_reads = access & NOUVEAU_BO_RD;
@@ -1272,8 +1360,16 @@ bo_wait_fence(struct nouveau_switch_bo *bo, uint32_t access)
          return 0;
       }
 
+      /* The completion that writes the GPU's L2 cache back is a submission of
+       * its own, on another channel, and the next work of this one waits for
+       * it. Memory the GPU only read has nothing in that cache to write: the
+       * fence of the work that read it is enough.
+       */
+      const bool needs_clean =
+         gpu_dirty || (previous_access & NOUVEAU_BO_WR) || !source;
+
       bool source_complete = false;
-      if (!cpu_visible) {
+      if (!cpu_visible && needs_clean) {
          if (!source) {
             _debug_printf("nouveau/switch: BO %u has a GPU-only fence "
                           "without a completion source\n", bo->base.handle);
@@ -1295,6 +1391,10 @@ bo_wait_fence(struct nouveau_switch_bo *bo, uint32_t access)
             if (producer_status != 0) {
                nouveau_switch_completion_source_unref(source);
                return producer_status;
+            }
+            if (!may_submit && !completion_source_covers(source, &fence)) {
+               nouveau_switch_completion_source_unref(source);
+               return -EAGAIN;
             }
          }
 
@@ -1337,7 +1437,7 @@ bo_wait_fence(struct nouveau_switch_bo *bo, uint32_t access)
       }
 
       if (!source_complete) {
-         if (!cpu_visible || (int32_t)fence.id < 0) {
+         if ((!cpu_visible && needs_clean) || (int32_t)fence.id < 0) {
             nouveau_switch_completion_source_unref(source);
             return -EIO;
          }
@@ -1360,13 +1460,15 @@ bo_wait_fence(struct nouveau_switch_bo *bo, uint32_t access)
             wait_ret = nouveau_switch_horizon_status_to_errno(status);
          }
          if (wait_ret != 0) {
-            _debug_printf(
-               "nouveau/switch: BO %u fence wait failed: %d "
-               "(access=0x%x previous=0x%x syncpoint=%u threshold=%u "
-               "timeout_ns=%llu)\n",
-               bo->base.handle, wait_ret,
-               access, previous_access, fence.id, fence.value,
-               (unsigned long long)timeout);
+            if (!(access & NOUVEAU_BO_NOBLOCK) || wait_ret != -EAGAIN) {
+               _debug_printf(
+                  "nouveau/switch: BO %u fence wait failed: %d "
+                  "(access=0x%x previous=0x%x syncpoint=%u threshold=%u "
+                  "timeout_ns=%llu)\n",
+                  bo->base.handle, wait_ret,
+                  access, previous_access, fence.id, fence.value,
+                  (unsigned long long)timeout);
+            }
             nouveau_switch_completion_source_unref(source);
             return wait_ret;
          }
@@ -1382,7 +1484,8 @@ bo_wait_fence(struct nouveau_switch_bo *bo, uint32_t access)
       const bool unchanged =
          bo->completion_source == source &&
          bo->fence.id == fence.id && bo->fence.value == fence.value &&
-         (source_complete || bo->fence_cpu_visible);
+         (source_complete || !needs_clean || bo->fence_cpu_visible) &&
+         (needs_clean || !bo->gpu_dirty);
       if (unchanged) {
          bo->fence.id = NOUVEAU_HORIZON_INVALID_FENCE_ID;
          bo->fence.value = 0;
@@ -1406,9 +1509,8 @@ bo_wait_fence(struct nouveau_switch_bo *bo, uint32_t access)
 }
 
 static void
-bo_destroy(struct nouveau_switch_bo *bo)
+bo_destroy_waited(struct nouveau_switch_bo *bo, int wait_ret)
 {
-   const int wait_ret = bo_wait_fence(bo, NOUVEAU_BO_RDWR);
    if (wait_ret) {
       simple_mtx_lock(&bo->lock);
       bo->quarantined = true;
@@ -1450,6 +1552,109 @@ bo_destroy(struct nouveau_switch_bo *bo)
    switch_device_unref(device);
 }
 
+/* The fence that led here is the one of a part of the GPU's work, and the one
+ * of the whole submission comes later. Waiting for it here stopped the thread
+ * that draws, with the list of fences locked, for every texture deleted and
+ * every upload buffer used up. The memory stays as it is until the GPU is done
+ * with it and goes then, at a submission that comes along.
+ */
+static bool
+bo_destroy_later(struct nouveau_switch_bo *bo)
+{
+   struct nouveau_switch_device *device =
+      nouveau_switch_device(bo->base.device);
+
+   if (!device->defer_bo_destroy)
+      return false;
+
+   simple_mtx_lock(&bo->lock);
+   const bool used = bo->access != 0 && bo->completion_source != NULL;
+   simple_mtx_unlock(&bo->lock);
+   if (!used)
+      return false;
+
+   simple_mtx_lock(&device->retired_lock);
+   bo->next_retired = NULL;
+   if (device->retired_tail)
+      device->retired_tail->next_retired = bo;
+   else
+      device->retired_head = bo;
+   device->retired_tail = bo;
+   device->retired_bytes += bo->base.size;
+   p_atomic_inc(&device->retired_count);
+   simple_mtx_unlock(&device->retired_lock);
+   return true;
+}
+
+/* Gives back what the GPU is done with. The list is in the order of use,
+ * nearly, so the first one it is not done with ends the search: a look costs
+ * a system call. With wait, all of them, and without it still enough of them
+ * to stay below the limits.
+ */
+static void
+device_reclaim_bos(struct nouveau_switch_device *device, bool wait)
+{
+   while (p_atomic_read(&device->retired_count)) {
+      simple_mtx_lock(&device->retired_lock);
+      struct nouveau_switch_bo *bo = device->retired_head;
+      bool block = wait;
+      if (bo) {
+         block |= device->retired_bytes > NOUVEAU_SWITCH_RETIRED_BO_BYTES ||
+                  device->retired_count > NOUVEAU_SWITCH_RETIRED_BO_COUNT;
+         device->retired_head = bo->next_retired;
+         if (!device->retired_head)
+            device->retired_tail = NULL;
+         device->retired_bytes -= bo->base.size;
+         p_atomic_dec(&device->retired_count);
+         bo->next_retired = NULL;
+      }
+      simple_mtx_unlock(&device->retired_lock);
+      if (!bo)
+         return;
+
+      const int ret = bo_wait_fence(
+         bo, NOUVEAU_BO_RDWR | (block ? 0 : NOUVEAU_BO_NOBLOCK), block);
+      if (ret == -EAGAIN && !block) {
+         simple_mtx_lock(&device->retired_lock);
+         bo->next_retired = device->retired_head;
+         device->retired_head = bo;
+         if (!device->retired_tail)
+            device->retired_tail = bo;
+         device->retired_bytes += bo->base.size;
+         p_atomic_inc(&device->retired_count);
+         simple_mtx_unlock(&device->retired_lock);
+         return;
+      }
+      /* Releases the BO's reference to the device. The caller has its own. */
+      bo_destroy_waited(bo, ret);
+   }
+}
+
+void
+nouveau_switch_device_reclaim_bos(struct nouveau_device *device, bool wait)
+{
+   if (device)
+      device_reclaim_bos(nouveau_switch_device(device), wait);
+}
+
+static void
+bo_destroy(struct nouveau_switch_bo *bo)
+{
+   struct nouveau_switch_device *device =
+      nouveau_switch_device(bo->base.device);
+
+   if (bo_destroy_later(bo)) {
+      /* Only above the limits is there something to do at once. */
+      if (p_atomic_read(&device->retired_count) >
+             NOUVEAU_SWITCH_RETIRED_BO_COUNT ||
+          p_atomic_read(&device->retired_bytes) >
+             NOUVEAU_SWITCH_RETIRED_BO_BYTES)
+         device_reclaim_bos(device, false);
+      return;
+   }
+   bo_destroy_waited(bo, bo_wait_fence(bo, NOUVEAU_BO_RDWR, true));
+}
+
 void
 nouveau_bo_ref(struct nouveau_bo *bo, struct nouveau_bo **pref)
 {
@@ -1481,7 +1686,21 @@ nouveau_bo_wait(struct nouveau_bo *bo, uint32_t access,
       }
    }
 
-   return bo_wait_fence(nouveau_switch_bo(bo), access);
+   return bo_wait_fence(nouveau_switch_bo(bo), access, true);
+}
+
+/* Whether the GPU uses the BO still, or will with what is not submitted yet, or
+ * has something for it in its cache. Submits nothing and waits for nothing.
+ */
+bool
+nouveau_switch_bo_busy(struct nouveau_bo *bo, struct nouveau_client *client)
+{
+   if (!bo)
+      return false;
+   if (client && nouveau_switch_client_push_get(client, bo))
+      return true;
+   return bo_wait_fence(nouveau_switch_bo(bo),
+                        NOUVEAU_BO_RDWR | NOUVEAU_BO_NOBLOCK, false) != 0;
 }
 
 int

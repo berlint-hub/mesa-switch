@@ -709,7 +709,9 @@ _mesa_glthread_finish(struct gl_context *ctx)
 
 /* A call that waits for this thread and that a program may ask glGetError
  * about right after: whether a texture or a buffer had the memory, whether a
- * shader or a program was taken. The ones a frame is made of are not.
+ * shader or a program was taken. The ones a frame is made of are not. (The
+ * calls that ask for memory without waiting for this thread say so themselves:
+ * marshal_call_after="ctx->GLThread.ErrorProbed = true;" in the XML files.)
  */
 static void
 _mesa_glthread_note_probed(struct gl_context *ctx, const char *func)
@@ -737,7 +739,7 @@ _mesa_glthread_end_frame(struct gl_context *ctx)
 {
    struct glthread_state *glthread = &ctx->GLThread;
 
-   if (glthread->ErrorCalls != 1)
+   if (!glthread->ErrorCalls)
       glthread->ErrorFreeFrames = 0;
    else if (glthread->ErrorFreeFrames < GLTHREAD_ERROR_FREE_FRAMES)
       glthread->ErrorFreeFrames++;

@@ -34,6 +34,11 @@ struct nouveau_context {
                    struct nv04_resource *,
                    unsigned offset, unsigned words, const uint32_t *);
 
+   /* A copy or an upload the GPU does replaced contents of a buffer that may
+    * be bound: what its caches have of it is out of date. May be NULL.
+    */
+   void (*buffer_written)(struct nouveau_context *, struct nv04_resource *);
+
    /* @return: @ref reduced by nr of references found in context */
    int (*invalidate_resource_storage)(struct nouveau_context *,
                                       struct pipe_resource *,
