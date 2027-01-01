@@ -333,8 +333,10 @@ nvc0_resource_fence(struct nvc0_context *nvc0, struct nv04_resource *res, uint32
 {
    if (res->mm) {
       nouveau_fence_ref(nvc0->base.fence, &res->fence, nvc0->base.screen);
-      if (flags & NOUVEAU_BO_WR)
+      if (flags & NOUVEAU_BO_WR) {
+         res->status |= NOUVEAU_BUFFER_STATUS_GPU_WROTE;
          nouveau_fence_ref(nvc0->base.fence, &res->fence_wr, nvc0->base.screen);
+      }
    }
 }
 

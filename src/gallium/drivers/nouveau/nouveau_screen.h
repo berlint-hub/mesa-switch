@@ -64,6 +64,7 @@ struct nouveau_screen {
    struct nouveau_mman *mm_GART;
 #ifdef __SWITCH__
    struct nouveau_mman *mm_upload; /* what textures are uploaded through */
+   bool buffer_own_fences; /* not those of the slab a buffer is a part of */
 #endif
 
    int64_t cpu_gpu_time_delta;

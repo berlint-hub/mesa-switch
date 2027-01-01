@@ -16,10 +16,17 @@ struct nouveau_bo;
  *  between GL calls
  *
  * USER_PTR: bo is backed by user memory mapped into the GPUs VM
+ *
+ * GPU_WROTE: the GPU wrote into the memory, and for all we know its cache has
+ *  not been written back since (only with nouveau_screen::buffer_own_fences)
+ *
+ * TEXTURE: has been bound as a buffer texture
  */
 #define NOUVEAU_BUFFER_STATUS_GPU_READING (1 << 0)
 #define NOUVEAU_BUFFER_STATUS_GPU_WRITING (1 << 1)
 #define NOUVEAU_BUFFER_STATUS_DIRTY       (1 << 2)
+#define NOUVEAU_BUFFER_STATUS_GPU_WROTE   (1 << 3)
+#define NOUVEAU_BUFFER_STATUS_TEXTURE     (1 << 4)
 #define NOUVEAU_BUFFER_STATUS_USER_PTR    (1 << 6)
 #define NOUVEAU_BUFFER_STATUS_USER_MEMORY (1 << 7)
 

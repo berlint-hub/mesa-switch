@@ -639,6 +639,8 @@ nvc0_cb_push(struct nouveau_context *nv,
    } else {
       nv->push_data(nv, res->bo, res->offset + offset, res->domain,
                     words * 4, data);
+      if (nv->buffer_written)
+         nv->buffer_written(nv, res);
    }
 }
 

@@ -60,13 +60,74 @@ nouveau_transfer_access(unsigned usage)
    return access;
 }
 
+/* The access to map a slab with that a buffer is a part of. The BO's fence is
+ * that of every buffer in there, and waiting for it submits what is recorded
+ * and lets the GPU run dry: for one glBufferSubData of a few bytes. With an
+ * access of 0 the map waits for nothing, and the buffer's own fences say
+ * whether it may be written.
+ *
+ * That takes uncached slabs on the Switch, where the CPU's and the GPU's
+ * caches know nothing of each other, and care for what the GPU wrote, see
+ * nouveau_buffer_written_back.
+ */
 static inline uint32_t
-nouveau_switch_map_access(uint32_t access)
+nouveau_slab_map_access(const struct nouveau_screen *screen, uint32_t access)
 {
 #ifdef __SWITCH__
-   return access;
+   return screen->buffer_own_fences ? 0 : access;
 #else
    return 0;
+#endif
+}
+
+/* Whether everything the GPU wrote into the buffer is in memory: done, and
+ * then written back from its cache by a later submission. Before, the CPU can
+ * neither read it nor write there.
+ */
+static inline bool
+nouveau_buffer_written_back(struct nouveau_screen *screen,
+                            struct nv04_resource *buf)
+{
+#ifdef __SWITCH__
+   if (!screen->buffer_own_fences || !buf->mm ||
+       !(buf->status & NOUVEAU_BUFFER_STATUS_GPU_WROTE))
+      return true;
+   if (!buf->fence_wr || !nouveau_fence_signalled(buf->fence_wr) ||
+       p_atomic_read(&screen->fence.submissions_done) <=
+          buf->fence_wr->signalled_at)
+      return false;
+   buf->status &= ~NOUVEAU_BUFFER_STATUS_GPU_WROTE;
+#endif
+   return true;
+}
+
+/* The same, but sees to it: submits what writes the cache back and waits for
+ * it, unless access has NOUVEAU_BO_NOBLOCK.
+ */
+static inline bool
+nouveau_buffer_write_back(struct nouveau_context *nv,
+                          struct nv04_resource *buf, uint32_t access)
+{
+   if (nouveau_buffer_written_back(nv->screen, buf))
+      return true;
+   if (BO_WAIT(nv->screen, buf->bo, NOUVEAU_BO_RD | access, nv->client))
+      return false;
+   buf->status &= ~NOUVEAU_BUFFER_STATUS_GPU_WROTE;
+   return true;
+}
+
+/* To be called for everything the GPU is told to write into a buffer, with
+ * past_caches unless it was written through the cache that reads it.
+ */
+static inline void
+nouveau_buffer_gpu_writes(struct nouveau_context *nv,
+                          struct nv04_resource *buf, bool past_caches)
+{
+#ifdef __SWITCH__
+   buf->status |= NOUVEAU_BUFFER_STATUS_GPU_WRITING |
+                  NOUVEAU_BUFFER_STATUS_GPU_WROTE;
+   if (past_caches && nv->buffer_written)
+      nv->buffer_written(nv, buf);
 #endif
 }
 
@@ -87,9 +148,11 @@ nouveau_buffer_allocate(struct nouveau_screen *screen,
 #ifdef __SWITCH__
       /* Horizon CPU and GPU caches are not hardware coherent.  Give buffers
        * which Gallium advertises as coherently mapped a dedicated uncached
-       * NvMap instead of suballocating them from the cached GART heap.
+       * NvMap instead of suballocating them from the GART heap, unless that
+       * is uncached too.
        */
-      if (buf->base.flags & PIPE_RESOURCE_FLAG_MAP_COHERENT) {
+      if (!screen->buffer_own_fences &&
+          (buf->base.flags & PIPE_RESOURCE_FLAG_MAP_COHERENT)) {
          const int ret = nouveau_bo_new(
             screen->device,
             NOUVEAU_BO_GART | NOUVEAU_BO_MAP | NOUVEAU_BO_COHERENT |
@@ -123,9 +186,9 @@ nouveau_buffer_allocate(struct nouveau_screen *screen,
 
 static inline void
 release_allocation(struct nouveau_mm_allocation **mm,
-                   struct nouveau_fence *fence)
+                   struct nouveau_fence *fence, uint64_t size)
 {
-   nouveau_fence_work(fence, nouveau_mm_free_work, *mm);
+   nouveau_fence_work_bytes(fence, nouveau_mm_free_work, *mm, size);
    (*mm) = NULL;
 }
 
@@ -137,8 +200,10 @@ nouveau_buffer_release_gpu_storage(struct nv04_resource *buf)
    nouveau_fence_work(buf->fence, nouveau_fence_unref_bo, buf->bo);
    buf->bo = NULL;
 
-   if (buf->mm)
-      release_allocation(&buf->mm, buf->fence);
+   if (buf->mm) {
+      buf->mm->gpu_wrote = buf->status & NOUVEAU_BUFFER_STATUS_GPU_WROTE;
+      release_allocation(&buf->mm, buf->fence, buf->base.width0);
+   }
 
    if (buf->domain == NOUVEAU_BO_VRAM)
       NOUVEAU_DRV_STAT_RES(buf, buf_obj_current_bytes_vid, -(uint64_t)buf->base.width0);
@@ -210,10 +275,12 @@ nouveau_transfer_staging(struct nouveau_context *nv,
    } else {
       tx->mm =
          nouveau_mm_allocate(nv->screen->mm_GART, size, &tx->bo, &tx->offset);
+      if (tx->mm)
+         tx->mm->gpu_wrote = false;
       if (tx->bo) {
          tx->offset += adj;
          if (!BO_MAP(nv->screen, tx->bo,
-                     nouveau_switch_map_access(access), NULL))
+                     nouveau_slab_map_access(nv->screen, access), NULL))
             tx->map = (uint8_t *)tx->bo->map + tx->offset;
       }
    }
@@ -235,6 +302,8 @@ nouveau_transfer_read(struct nouveau_context *nv, struct nouveau_transfer *tx)
 
    nv->copy_data(nv, tx->bo, tx->offset, NOUVEAU_BO_GART,
                  buf->bo, buf->offset + base, buf->domain, size);
+   if (tx->mm)
+      tx->mm->gpu_wrote = true;
 
    if (BO_WAIT(nv->screen, tx->bo, NOUVEAU_BO_RD, nv->client))
       return false;
@@ -253,6 +322,7 @@ nouveau_transfer_write(struct nouveau_context *nv, struct nouveau_transfer *tx,
    uint8_t *data = tx->map + offset;
    const unsigned base = tx->base.box.x + offset;
    const bool can_cb = !((base | size) & 3);
+   bool past_caches = true;
 
    if (buf->data)
       memcpy(data, buf->data + base, size);
@@ -274,12 +344,14 @@ nouveau_transfer_write(struct nouveau_context *nv, struct nouveau_transfer *tx,
 #endif
       nv->copy_data(nv, buf->bo, buf->offset + base, buf->domain,
                     tx->bo, tx->offset + offset, NOUVEAU_BO_GART, size);
-   } else if (nv->push_cb && can_cb)
+   } else if (nv->push_cb && can_cb) {
       nv->push_cb(nv, buf,
                   base, size / 4, (const uint32_t *)data);
-   else
+      past_caches = false;
+   } else
       nv->push_data(nv, buf->bo, buf->offset + base, buf->domain, size, data);
 
+   nouveau_buffer_gpu_writes(nv, buf, past_caches);
    nouveau_fence_ref(nv->fence, &buf->fence, nv->screen);
    nouveau_fence_ref(nv->fence, &buf->fence_wr, nv->screen);
 }
@@ -305,9 +377,14 @@ nouveau_buffer_sync(struct nouveau_context *nv,
                            !nouveau_fence_signalled(buf->fence));
       if (!nouveau_fence_wait(buf->fence, &nv->debug))
          return false;
-
-      nouveau_fence_ref(NULL, &buf->fence, nv->screen);
    }
+
+   /* Before the fence goes, which tells when that is so. */
+   if (!nouveau_buffer_write_back(nv, buf, 0))
+      return false;
+
+   if (rw != PIPE_MAP_READ)
+      nouveau_fence_ref(NULL, &buf->fence, nv->screen);
    nouveau_fence_ref(NULL, &buf->fence_wr, nv->screen);
 
    return true;
@@ -341,6 +418,7 @@ nouveau_buffer_transfer_init(struct nouveau_transfer *tx,
    tx->base.layer_stride = 0;
 
    tx->bo = NULL;
+   tx->mm = NULL;
    tx->map = NULL;
 }
 
@@ -352,7 +430,7 @@ nouveau_buffer_transfer_del(struct nouveau_context *nv,
       if (likely(tx->bo)) {
          nouveau_fence_work(nv->fence, nouveau_fence_unref_bo, tx->bo);
          if (tx->mm)
-            release_allocation(&tx->mm, nv->fence);
+            release_allocation(&tx->mm, nv->fence, tx->base.box.width);
       } else {
          align_free(tx->map -
                     (tx->base.box.x & NOUVEAU_MIN_BUFFER_MAP_ALIGN_MASK));
@@ -370,6 +448,7 @@ nouveau_buffer_cache(struct nouveau_context *nv, struct nv04_resource *buf)
    tx.base.box.x = 0;
    tx.base.box.width = buf->base.width0;
    tx.bo = NULL;
+   tx.mm = NULL;
    tx.map = NULL;
 
    if (!buf->data)
@@ -400,7 +479,8 @@ nouveau_buffer_cache(struct nouveau_context *nv, struct nv04_resource *buf)
  * operation to complete on this data.
  */
 static inline bool
-nouveau_buffer_should_discard(struct nv04_resource *buf, unsigned usage)
+nouveau_buffer_should_discard(struct nouveau_context *nv,
+                              struct nv04_resource *buf, unsigned usage)
 {
    if (!(usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE))
       return false;
@@ -408,7 +488,13 @@ nouveau_buffer_should_discard(struct nv04_resource *buf, unsigned usage)
       return false;
    if (unlikely(usage & PIPE_MAP_PERSISTENT))
       return false;
-   return buf->mm && nouveau_buffer_busy(buf, PIPE_MAP_WRITE);
+#ifdef __SWITCH__
+   /* Too large for a slab: its fence is the BO's. */
+   if (nv->screen->buffer_own_fences && !buf->mm)
+      return buf->bo && BO_BUSY(nv->screen, buf->bo, nv->client);
+#endif
+   return buf->mm && (nouveau_buffer_busy(buf, PIPE_MAP_WRITE) ||
+                      !nouveau_buffer_written_back(nv->screen, buf));
 }
 
 /* Returns a pointer to a memory area representing a window into the
@@ -563,12 +649,27 @@ nouveau_buffer_transfer_map(struct pipe_context *pipe,
 
    /* At this point, buf->domain == GART */
 
-   if (nouveau_buffer_should_discard(buf, usage)) {
+   if (nouveau_buffer_should_discard(nv, buf, usage)) {
       int ref = buf->base.reference.count - 1;
       nouveau_buffer_reallocate(nv->screen, buf, buf->domain);
       if (ref > 0) /* any references inside context possible ? */
          nv->invalidate_resource_storage(nv, &buf->base, ref);
    }
+
+#ifdef __SWITCH__
+   /* A part of a buffer with a BO of its own, which the GPU uses. */
+   if (nv->screen->buffer_own_fences && !buf->mm && buf->bo &&
+       (usage & PIPE_MAP_DISCARD_RANGE) &&
+       !(usage & (PIPE_MAP_READ | PIPE_MAP_UNSYNCHRONIZED |
+                  PIPE_MAP_PERSISTENT | PIPE_MAP_DISCARD_WHOLE_RESOURCE)) &&
+       box->width <= (1 << 20) &&
+       BO_BUSY(nv->screen, buf->bo, nv->client)) {
+      map = nouveau_transfer_staging(nv, tx, true,
+                                     nouveau_transfer_access(usage));
+      if (map)
+         return map;
+   }
+#endif
 
    /* Note that nouveau_bo_map ends up doing a nouveau_bo_wait with the
     * relevant flags. If buf->mm is set, that means this resource is part of a
@@ -577,7 +678,8 @@ nouveau_buffer_transfer_map(struct pipe_context *pipe,
     * reasonable buffer for that case.
     */
    ret = BO_MAP(nv->screen, buf->bo,
-                buf->mm ? nouveau_switch_map_access(
+                buf->mm ? nouveau_slab_map_access(
+                             nv->screen,
                              nouveau_screen_transfer_flags(usage)) :
                           nouveau_screen_transfer_flags(usage),
                 nv->client);
@@ -588,14 +690,33 @@ nouveau_buffer_transfer_map(struct pipe_context *pipe,
    map = (uint8_t *)buf->bo->map + buf->offset + box->x;
 
    /* using kernel fences only if !buf->mm */
-   if ((usage & PIPE_MAP_UNSYNCHRONIZED) || !buf->mm)
+   if (!buf->mm)
       return map;
+
+   const bool written_back = nouveau_buffer_written_back(nv->screen, buf);
+
+   if (usage & PIPE_MAP_UNSYNCHRONIZED) {
+      /* Nothing to wait for, but what the GPU wrote next to the range can
+       * still have to come out of its cache. Let it do this write as well,
+       * or wait for that once if the map is there to stay.
+       */
+      if (!written_back && (usage & PIPE_MAP_PERSISTENT))
+         nouveau_buffer_write_back(nv, buf, 0);
+      if (written_back || !(usage & PIPE_MAP_DISCARD_RANGE) ||
+          (usage & (PIPE_MAP_PERSISTENT | PIPE_MAP_DISCARD_WHOLE_RESOURCE)))
+         return map;
+      map = nouveau_transfer_staging(nv, tx, true,
+                                     nouveau_transfer_access(usage));
+      if (!map)
+         FREE(tx);
+      return map;
+   }
 
    /* If the GPU is currently reading/writing this buffer, we shouldn't
     * interfere with its progress. So instead we either wait for the GPU to
     * complete its operation, or set up a staging area to perform our work in.
     */
-   if (nouveau_buffer_busy(buf, usage & PIPE_MAP_READ_WRITE)) {
+   if (!written_back || nouveau_buffer_busy(buf, usage & PIPE_MAP_READ_WRITE)) {
       if (unlikely(usage & (PIPE_MAP_DISCARD_WHOLE_RESOURCE |
                             PIPE_MAP_PERSISTENT))) {
          /* Discarding was not possible, must sync because
@@ -609,11 +730,14 @@ nouveau_buffer_transfer_map(struct pipe_context *pipe,
                                   nouveau_transfer_access(usage));
          map = tx->map;
       } else
-      if (nouveau_buffer_busy(buf, PIPE_MAP_READ)) {
-         if (usage & PIPE_MAP_DONTBLOCK)
-            map = NULL;
-         else
+      if (!written_back || nouveau_buffer_busy(buf, PIPE_MAP_READ)) {
+         if (!(usage & PIPE_MAP_DONTBLOCK))
             nouveau_buffer_sync(nv, buf, usage & PIPE_MAP_READ_WRITE);
+         else
+         if (written_back ||
+             nouveau_buffer_busy(buf, usage & PIPE_MAP_READ_WRITE) ||
+             !nouveau_buffer_write_back(nv, buf, NOUVEAU_BO_NOBLOCK))
+            map = NULL;
       } else {
          /* It is expected that the returned buffer be a representation of the
           * data in question, so we must copy it over from the buffer. */
@@ -714,6 +838,7 @@ nouveau_copy_buffer(struct nouveau_context *nv,
                     src->bo, src->offset + srcx, src->domain, size);
 
       dst->status |= NOUVEAU_BUFFER_STATUS_GPU_WRITING;
+      nouveau_buffer_gpu_writes(nv, dst, true);
       nouveau_fence_ref(nv->fence, &dst->fence, nv->screen);
       nouveau_fence_ref(nv->fence, &dst->fence_wr, nv->screen);
 
@@ -756,7 +881,8 @@ nouveau_resource_map_offset(struct nouveau_context *nv,
       unsigned rw;
       rw = (flags & NOUVEAU_BO_WR) ? PIPE_MAP_WRITE : PIPE_MAP_READ;
       nouveau_buffer_sync(nv, res, rw);
-      if (BO_MAP(nv->screen, res->bo, nouveau_switch_map_access(flags), NULL))
+      if (BO_MAP(nv->screen, res->bo,
+                 nouveau_slab_map_access(nv->screen, flags), NULL))
          return NULL;
    } else {
       if (BO_MAP(nv->screen, res->bo, flags, nv->client))
@@ -941,9 +1067,9 @@ nouveau_buffer_migrate(struct nouveau_context *nv,
       if (!nouveau_buffer_allocate(screen, buf, new_domain))
          return false;
       ret = BO_MAP(nv->screen, buf->bo,
-                   nouveau_switch_map_access(NOUVEAU_BO_WR), nv->client);
+                   nouveau_slab_map_access(screen, NOUVEAU_BO_WR), nv->client);
       if (ret)
-         return ret;
+         return false;
       memcpy((uint8_t *)buf->bo->map + buf->offset, buf->data, size);
       align_free(buf->data);
    } else
@@ -966,10 +1092,15 @@ nouveau_buffer_migrate(struct nouveau_context *nv,
 
       nv->copy_data(nv, buf->bo, buf->offset, new_domain,
                     bo, offset, old_domain, buf->base.width0);
+      nouveau_buffer_gpu_writes(nv, buf, true);
+#ifdef __SWITCH__
+      nouveau_fence_ref(nv->fence, &buf->fence, nv->screen);
+      nouveau_fence_ref(nv->fence, &buf->fence_wr, nv->screen);
+#endif
 
       nouveau_fence_work(nv->fence, nouveau_fence_unref_bo, bo);
       if (mm)
-         release_allocation(&mm, nv->fence);
+         release_allocation(&mm, nv->fence, buf->base.width0);
    } else
    if (new_domain == NOUVEAU_BO_VRAM && old_domain == 0) {
       struct nouveau_transfer tx;
@@ -979,6 +1110,7 @@ nouveau_buffer_migrate(struct nouveau_context *nv,
       tx.base.box.x = 0;
       tx.base.box.width = buf->base.width0;
       tx.bo = NULL;
+      tx.mm = NULL;
       tx.map = NULL;
       if (!nouveau_transfer_staging(nv, &tx, false, NOUVEAU_BO_WR))
          return false;
@@ -1012,7 +1144,7 @@ nouveau_user_buffer_upload(struct nouveau_context *nv,
       return false;
 
    ret = BO_MAP(nv->screen, buf->bo,
-                nouveau_switch_map_access(NOUVEAU_BO_WR), nv->client);
+                nouveau_slab_map_access(screen, NOUVEAU_BO_WR), nv->client);
    if (ret)
       return false;
    memcpy((uint8_t *)buf->bo->map + buf->offset + base, buf->data + base, size);
@@ -1118,8 +1250,9 @@ nouveau_scratch_runout(struct nouveau_context *nv, unsigned size)
 
    ret = nouveau_scratch_bo_alloc(nv, &nv->scratch.runout->bo[n], size);
    if (!ret) {
+      /* A new BO, nobody uses it. */
       ret = BO_MAP(nv->screen, nv->scratch.runout->bo[n],
-                   nouveau_switch_map_access(NOUVEAU_BO_WR), NULL);
+                   nouveau_slab_map_access(nv->screen, NOUVEAU_BO_WR), NULL);
       if (ret)
          nouveau_bo_ref(NULL, &nv->scratch.runout->bo[--nv->scratch.runout->nr]);
    }

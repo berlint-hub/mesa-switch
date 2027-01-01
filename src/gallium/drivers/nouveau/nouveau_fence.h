@@ -36,6 +36,10 @@ struct nouveau_fence {
    bool native_fence_valid;
    bool native_fence_cpu_visible;
    uint64_t batch_cookie;
+   uint64_t submission;   /* the submission it is the last fence of, else 0 */
+   uint64_t signalled_at; /* how many submissions there were when it was seen
+                           * signalled */
+   uint64_t work_bytes;   /* what its work gives back */
 #endif
    int state;
    int ref;
@@ -54,6 +58,13 @@ struct nouveau_fence_list {
    uint32_t (*update)(struct pipe_screen *);
 #ifdef __SWITCH__
    uint64_t next_batch_cookie;
+   /* What the GPU wrote can still be in its L2 cache when the fence behind it
+    * signals. Every submission begins with writing that cache back, so it is
+    * in memory once a submission made after that moment has got to its end.
+    */
+   uint64_t submissions;      /* made so far */
+   uint64_t submissions_done; /* the last one whose own fence was seen */
+   uint64_t work_bytes;       /* of all the fences */
    bool perf_enabled;
    uint32_t perf_log_interval;
    uint64_t native_assign_calls;
@@ -88,6 +99,9 @@ void _nouveau_fence_ref(struct nouveau_fence *, struct nouveau_fence **);
 MUST_CHECK bool nouveau_fence_new(struct nouveau_context *, struct nouveau_fence **);
 void nouveau_fence_cleanup(struct nouveau_context *);
 bool nouveau_fence_work(struct nouveau_fence *, void (*)(void *), void *);
+/* For work that gives memory back. */
+bool nouveau_fence_work_bytes(struct nouveau_fence *, void (*)(void *), void *,
+                              uint64_t bytes);
 void nouveau_fence_update(struct nouveau_screen *, bool flushed);
 /** returns false on error */
 MUST_CHECK bool nouveau_fence_next_if_current(struct nouveau_context *, struct nouveau_fence *);

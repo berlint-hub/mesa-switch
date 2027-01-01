@@ -516,6 +516,8 @@ nvc0_validate_tic(struct nvc0_context *nvc0, int s)
 
       res->status &= ~NOUVEAU_BUFFER_STATUS_GPU_WRITING;
       res->status |=  NOUVEAU_BUFFER_STATUS_GPU_READING;
+      if (res->base.target == PIPE_BUFFER)
+         res->status |= NOUVEAU_BUFFER_STATUS_TEXTURE;
 
       if (!dirty)
          continue;
@@ -578,6 +580,8 @@ nve4_validate_tic(struct nvc0_context *nvc0, unsigned s)
 
       res->status &= ~NOUVEAU_BUFFER_STATUS_GPU_WRITING;
       res->status |=  NOUVEAU_BUFFER_STATUS_GPU_READING;
+      if (res->base.target == PIPE_BUFFER)
+         res->status |= NOUVEAU_BUFFER_STATUS_TEXTURE;
 
       nvc0->tex_handles[s][i] &= ~NVE4_TIC_ENTRY_INVALID;
       nvc0->tex_handles[s][i] |= tic->id;

@@ -43,6 +43,11 @@ struct nouveau_mman {
    uint64_t free_limit;    /* of what is kept in slabs nobody uses, 0 for all */
    uint64_t free_bytes;    /* and what that is now, counted with a limit only */
    uint32_t free_clock;
+   /* Parts the GPU wrote, until its cache is written back. */
+   const uint64_t *submissions;
+   simple_mtx_t unwritten_lock;
+   struct nouveau_mm_allocation *unwritten_head;
+   struct nouveau_mm_allocation *unwritten_tail;
 };
 
 struct mm_slab {
@@ -237,6 +242,8 @@ nouveau_mm_allocate(struct nouveau_mman *cache,
 
    alloc->offset = *offset;
    alloc->priv = (void *)slab;
+   alloc->gpu_wrote = true;
+   alloc->next = NULL;
 
    return alloc;
 }
@@ -290,8 +297,8 @@ mm_give_back_oldest(struct nouveau_mman *cache)
    return left > cache->free_limit;
 }
 
-void
-nouveau_mm_free(struct nouveau_mm_allocation *alloc)
+static void
+mm_free_now(struct nouveau_mm_allocation *alloc)
 {
    struct mm_slab *slab = (struct mm_slab *)alloc->priv;
    struct nouveau_mman *cache = slab->cache;
@@ -329,6 +336,61 @@ nouveau_mm_free(struct nouveau_mm_allocation *alloc)
 }
 
 void
+nouveau_mm_free(struct nouveau_mm_allocation *alloc)
+{
+   struct nouveau_mman *cache = ((struct mm_slab *)alloc->priv)->cache;
+
+   if (!cache->submissions || !alloc->gpu_wrote) {
+      mm_free_now(alloc);
+      return;
+   }
+
+   alloc->next = NULL;
+   simple_mtx_lock(&cache->unwritten_lock);
+   alloc->freed_at = p_atomic_read(cache->submissions);
+   if (cache->unwritten_tail)
+      cache->unwritten_tail->next = alloc;
+   else
+      cache->unwritten_head = alloc;
+   cache->unwritten_tail = alloc;
+   simple_mtx_unlock(&cache->unwritten_lock);
+}
+
+void
+nouveau_mm_set_write_back(struct nouveau_mman *cache,
+                          const uint64_t *submissions)
+{
+   if (cache)
+      cache->submissions = submissions;
+}
+
+void
+nouveau_mm_written_back(struct nouveau_mman *cache, uint64_t submission)
+{
+   if (!cache || !p_atomic_read(&cache->unwritten_head))
+      return;
+
+   for (;;) {
+      struct nouveau_mm_allocation *alloc;
+
+      simple_mtx_lock(&cache->unwritten_lock);
+      alloc = cache->unwritten_head;
+      if (alloc && alloc->freed_at < submission) {
+         cache->unwritten_head = alloc->next;
+         if (!alloc->next)
+            cache->unwritten_tail = NULL;
+      } else {
+         alloc = NULL;
+      }
+      simple_mtx_unlock(&cache->unwritten_lock);
+
+      if (!alloc)
+         return;
+      mm_free_now(alloc);
+   }
+}
+
+void
 nouveau_mm_free_work(void *data)
 {
    nouveau_mm_free(data);
@@ -351,6 +413,10 @@ nouveau_mm_create(struct nouveau_device *dev, uint32_t domain,
    cache->free_limit = 0;
    cache->free_bytes = 0;
    cache->free_clock = 0;
+   cache->submissions = NULL;
+   cache->unwritten_head = NULL;
+   cache->unwritten_tail = NULL;
+   simple_mtx_init(&cache->unwritten_lock, mtx_plain);
 
    for (i = 0; i < MM_NUM_BUCKETS; ++i) {
       list_inithead(&cache->bucket[i].free);
@@ -392,6 +458,8 @@ nouveau_mm_destroy(struct nouveau_mman *cache)
    if (!cache)
       return;
 
+   nouveau_mm_written_back(cache, UINT64_MAX);
+
    for (i = 0; i < MM_NUM_BUCKETS; ++i) {
       if (!list_is_empty(&cache->bucket[i].used) ||
           !list_is_empty(&cache->bucket[i].full))
@@ -403,6 +471,7 @@ nouveau_mm_destroy(struct nouveau_mman *cache)
       nouveau_mm_free_slabs(&cache->bucket[i].full);
       simple_mtx_destroy(&cache->bucket[i].lock);
    }
+   simple_mtx_destroy(&cache->unwritten_lock);
 
    FREE(cache);
 }

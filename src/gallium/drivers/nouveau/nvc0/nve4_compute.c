@@ -962,6 +962,8 @@ nve4_compute_validate_textures(struct nvc0_context *nvc0)
 
       res->status &= ~NOUVEAU_BUFFER_STATUS_GPU_WRITING;
       res->status |=  NOUVEAU_BUFFER_STATUS_GPU_READING;
+      if (res->base.target == PIPE_BUFFER)
+         res->status |= NOUVEAU_BUFFER_STATUS_TEXTURE;
 
       nvc0->tex_handles[s][i] &= ~NVE4_TIC_ENTRY_INVALID;
       nvc0->tex_handles[s][i] |= tic->id;

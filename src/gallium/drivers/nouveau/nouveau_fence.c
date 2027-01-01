@@ -24,6 +24,7 @@
 #include "nouveau_context.h"
 #include "nouveau_winsys.h"
 #include "nouveau_fence.h"
+#include "nouveau_mm.h"
 #include "util/os_time.h"
 
 #if DETECT_OS_POSIX
@@ -65,6 +66,11 @@ nouveau_fence_trigger_work(struct nouveau_fence *fence)
 
    struct nouveau_fence_work *work, *tmp;
 
+#ifdef __SWITCH__
+   fence->screen->fence.work_bytes -= fence->work_bytes;
+   fence->work_bytes = 0;
+#endif
+
    LIST_FOR_EACH_ENTRY_SAFE(work, tmp, &fence->work, list) {
       work->func(work->data);
       list_del(&work->list);
@@ -79,6 +85,9 @@ nouveau_fence_quarantine_work(struct nouveau_fence *fence)
    simple_mtx_assert_locked(&fence->screen->fence.lock);
 
    struct nouveau_fence_work *work, *tmp;
+
+   fence->screen->fence.work_bytes -= fence->work_bytes;
+   fence->work_bytes = 0;
 
    /* Retain work->data until GPU completion is known: callbacks may free
     * live storage. The callback nodes own no GPU storage and can be
@@ -276,6 +285,11 @@ _nouveau_fence_update(struct nouveau_screen *screen, bool flushed)
       next = fence->next;
       sequence = fence->sequence;
 
+#ifdef __SWITCH__
+      fence->signalled_at = fence_list->submissions;
+      if (fence->submission)
+         p_atomic_set(&fence_list->submissions_done, fence->submission);
+#endif
       fence->state = NOUVEAU_FENCE_STATE_SIGNALLED;
 
       nouveau_fence_trigger_work(fence);
@@ -287,6 +301,11 @@ _nouveau_fence_update(struct nouveau_screen *screen, bool flushed)
    fence_list->head = next;
    if (!next)
       fence_list->tail = NULL;
+
+#ifdef __SWITCH__
+   nouveau_mm_written_back(screen->mm_GART,
+                           p_atomic_read(&fence_list->submissions_done));
+#endif
 
    if (flushed) {
       for (fence = next; fence; fence = fence->next)
@@ -557,6 +576,13 @@ bool
 nouveau_fence_work(struct nouveau_fence *fence,
                    void (*func)(void *), void *data)
 {
+   return nouveau_fence_work_bytes(fence, func, data, 0);
+}
+
+bool
+nouveau_fence_work_bytes(struct nouveau_fence *fence,
+                         void (*func)(void *), void *data, uint64_t bytes)
+{
    struct nouveau_fence_work *work;
    struct nouveau_screen *screen;
 
@@ -578,9 +604,43 @@ nouveau_fence_work(struct nouveau_fence *fence,
    nouveau_screen_submission_lock(screen);
 #endif
    simple_mtx_lock(&screen->fence.lock);
+#ifdef __SWITCH__
+   /* Another thread can have seen it signalled since. Its work is done then,
+    * and what is added now would stay there for good.
+    */
+   if (fence->state == NOUVEAU_FENCE_STATE_SIGNALLED) {
+      simple_mtx_unlock(&screen->fence.lock);
+      nouveau_screen_submission_unlock(screen);
+      FREE(work);
+      func(data);
+      return true;
+   }
+#endif
    list_add(&work->list, &fence->work);
+#ifdef __SWITCH__
+   /* Every 64 is every 32 buffers written anew, each time a submission. What
+    * counts is the memory that waits for the fence.
+    */
+   fence->work_bytes += bytes;
+   screen->fence.work_bytes += bytes;
+   if (++fence->work_count > 1024 || fence->work_bytes > (16u << 20))
+      nouveau_fence_kick(fence);
+
+   /* And there has to be an end to it when the GPU does not keep up. */
+   while (unlikely(screen->fence.work_bytes > (96u << 20)) &&
+          screen->fence.head) {
+      struct nouveau_fence *oldest = NULL;
+
+      _nouveau_fence_ref(screen->fence.head, &oldest);
+      const bool done = _nouveau_fence_wait(oldest, NULL, UINT64_MAX);
+      _nouveau_fence_ref(NULL, &oldest);
+      if (!done)
+         break;
+   }
+#else
    if (++fence->work_count > 64)
       nouveau_fence_kick(fence);
+#endif
    simple_mtx_unlock(&screen->fence.lock);
 #ifdef __SWITCH__
    nouveau_screen_submission_unlock(screen);
