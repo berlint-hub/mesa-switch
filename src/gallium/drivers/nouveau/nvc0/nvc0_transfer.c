@@ -1,8 +1,8 @@
 
 #include "util/format/u_format.h"
 
-#include "nouveau_mm.h"
 #include "nvc0/nvc0_context.h"
+#include "nouveau_mm.h"
 
 struct nvc0_transfer {
    struct pipe_transfer base;
