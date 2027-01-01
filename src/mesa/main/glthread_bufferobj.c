@@ -449,6 +449,11 @@ _mesa_marshal_BufferData_merged(GLuint target_or_name, GLsizeiptr size,
    struct gl_buffer_object *upload_buffer = NULL;
    unsigned upload_offset = 0;
 
+   /* Whether there was the memory may be what the next glGetError is for. The
+    * small ones are a frame's own data. */
+   if (size >= 1024 * 1024)
+      ctx->GLThread.ErrorProbed = true;
+
    /* Data that does not fit in a batch would have this thread wait for the
     * GL thread to run everything before it, then make the call itself: for
     * Doom 3, whose vertex cache gives buffers their data this way every

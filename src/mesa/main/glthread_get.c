@@ -183,22 +183,23 @@ _mesa_unmarshal_GetError(struct gl_context *ctx,
    return 0;
 }
 
-/* Quake 2's engine asks at the end of every frame, only to print what it is
- * told, and waited here for the whole frame to be run. A program that asks
- * once a frame, and has been told of no error for GLTHREAD_ERROR_FREE_FRAMES
- * of them, is told what is known by now: an error in what has not been run
- * yet is what a later frame's call returns. After a call an answer may be
- * wanted about at once (_mesa_glthread_note_probed), or a second one in a
- * frame, it waits as ever.
+/* Quake 2's engine asks at the end of every frame, and OpenSceneGraph (OpenMW)
+ * after every one of a frame's render stages, only to print what they are
+ * told, and waited here for all of it to be run: a fifth of the time of
+ * OpenMW's drawing thread. A program that asks in every frame, and has been
+ * told of no error for GLTHREAD_ERROR_FREE_FRAMES of them, is told what is
+ * known by now: an error in what has not been run yet is what a later call
+ * returns, and then it waits again. So does the first one after a call an
+ * answer may be wanted about at once (_mesa_glthread_note_probed).
  */
 GLenum GLAPIENTRY
 _mesa_marshal_GetError(void)
 {
    GET_CURRENT_CONTEXT(ctx);
    struct glthread_state *glthread = &ctx->GLThread;
-   const bool first = !glthread->ErrorCalls++;
 
-   if (first && !glthread->ErrorProbed && !glthread->AsyncGetDisabled &&
+   glthread->ErrorCalls++;
+   if (!glthread->ErrorProbed && !glthread->AsyncGetDisabled &&
        !glthread->inside_begin_end &&
        glthread->ErrorFreeFrames >= GLTHREAD_ERROR_FREE_FRAMES &&
        p_atomic_read_relaxed(&ctx->ErrorValue) == GL_NO_ERROR)
@@ -208,7 +209,7 @@ _mesa_marshal_GetError(void)
    const GLenum error = CALL_GetError(ctx->Dispatch.Current, ());
 
    glthread->ErrorProbed = false;
-   if (error != GL_NO_ERROR || !first)
+   if (error != GL_NO_ERROR)
       glthread->ErrorFreeFrames = 0;
    return error;
 }

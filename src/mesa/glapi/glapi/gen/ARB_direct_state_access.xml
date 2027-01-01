@@ -288,14 +288,16 @@
       <param name="renderbuffers" type="GLuint *" />
    </function>
 
-   <function name="NamedRenderbufferStorage">
+   <function name="NamedRenderbufferStorage"
+             marshal_call_after="ctx->GLThread.ErrorProbed = true;">
       <param name="renderbuffer" type="GLuint" />
       <param name="internalformat" type="GLenum" />
       <param name="width" type="GLsizei" />
       <param name="height" type="GLsizei" />
    </function>
 
-   <function name="NamedRenderbufferStorageMultisample">
+   <function name="NamedRenderbufferStorageMultisample"
+             marshal_call_after="ctx->GLThread.ErrorProbed = true;">
       <param name="renderbuffer" type="GLuint" />
       <param name="samples" type="GLsizei" />
       <param name="internalformat" type="GLenum" />
@@ -331,14 +333,16 @@
       <param name="size" type="GLsizeiptr" />
    </function>
 
-   <function name="TextureStorage1D" no_error="true">
+   <function name="TextureStorage1D" no_error="true"
+             marshal_call_after="ctx->GLThread.ErrorProbed = true;">
       <param name="texture" type="GLuint" />
       <param name="levels" type="GLsizei" />
       <param name="internalformat" type="GLenum" />
       <param name="width" type="GLsizei" />
    </function>
 
-   <function name="TextureStorage2D" no_error="true">
+   <function name="TextureStorage2D" no_error="true"
+             marshal_call_after="ctx->GLThread.ErrorProbed = true;">
       <param name="texture" type="GLuint" />
       <param name="levels" type="GLsizei" />
       <param name="internalformat" type="GLenum" />
@@ -346,7 +350,8 @@
       <param name="height" type="GLsizei" />
    </function>
 
-   <function name="TextureStorage3D" no_error="true">
+   <function name="TextureStorage3D" no_error="true"
+             marshal_call_after="ctx->GLThread.ErrorProbed = true;">
       <param name="texture" type="GLuint" />
       <param name="levels" type="GLsizei" />
       <param name="internalformat" type="GLenum" />
@@ -355,7 +360,8 @@
       <param name="depth" type="GLsizei" />
    </function>
 
-   <function name="TextureStorage2DMultisample">
+   <function name="TextureStorage2DMultisample"
+             marshal_call_after="ctx->GLThread.ErrorProbed = true;">
       <param name="texture" type="GLuint" />
       <param name="samples" type="GLsizei" />
       <param name="internalformat" type="GLenum" />
@@ -364,7 +370,8 @@
       <param name="fixedsamplelocations" type="GLboolean" />
    </function>
 
-   <function name="TextureStorage3DMultisample">
+   <function name="TextureStorage3DMultisample"
+             marshal_call_after="ctx->GLThread.ErrorProbed = true;">
       <param name="texture" type="GLuint" />
       <param name="samples" type="GLsizei" />
       <param name="internalformat" type="GLenum" />

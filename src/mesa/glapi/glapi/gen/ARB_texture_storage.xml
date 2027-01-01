@@ -10,14 +10,16 @@
 
   <enum name="TEXTURE_IMMUTABLE_FORMAT" value="0x912F"/>
 
-  <function name="TexStorage1D" no_error="true">
+  <function name="TexStorage1D" no_error="true"
+            marshal_call_after="ctx->GLThread.ErrorProbed = true;">
     <param name="target" type="GLenum"/>
     <param name="levels" type="GLsizei"/>
     <param name="internalFormat" type="GLenum"/>
     <param name="width" type="GLsizei"/>
   </function>
 
-  <function name="TexStorage2D" es2="3.0" no_error="true">
+  <function name="TexStorage2D" es2="3.0" no_error="true"
+            marshal_call_after="ctx->GLThread.ErrorProbed = true;">
     <param name="target" type="GLenum"/>
     <param name="levels" type="GLsizei"/>
     <param name="internalFormat" type="GLenum"/>
@@ -25,7 +27,8 @@
     <param name="height" type="GLsizei"/>
   </function>
 
-  <function name="TexStorage3D" es2="3.0" no_error="true">
+  <function name="TexStorage3D" es2="3.0" no_error="true"
+            marshal_call_after="ctx->GLThread.ErrorProbed = true;">
     <param name="target" type="GLenum"/>
     <param name="levels" type="GLsizei"/>
     <param name="internalFormat" type="GLenum"/>
