@@ -897,6 +897,18 @@ nve4_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
    BEGIN_NVC0(push, SUBC_CP(NV50_GRAPH_SERIALIZE), 1);
    PUSH_DATA (push, 0);
 
+   /* The compute scheduler (SKED) keeps launch descriptors in a cache, writes
+    * to them, and writes them back when it needs the room: in the middle of a
+    * later launch. If the scratch BO this one is in is gone by then, that is an
+    * MMU fault and the end of the channel. Nothing of it may be left in the
+    * cache when the fence says the GPU is done with the BO. Maxwell B has a
+    * method for it, INVALIDATE_SKED_CACHES, which NVK uses for the same reason
+    * (nvk_cmd_buffer_alloc_qmd). The launch above is done by now.
+    */
+   if (screen->compute->oclass >= GM200_COMPUTE_CLASS &&
+       screen->compute->oclass < GA102_COMPUTE_CLASS)
+      IMMED_NVC0(push, SUBC_CP(0x0298), 0);
+
    nvc0_update_compute_invocations_counter(nvc0, info);
 #ifdef __SWITCH__
    nvc0_program_track_use(nvc0, nvc0->compprog);
