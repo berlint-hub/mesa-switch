@@ -3799,7 +3799,6 @@ lp_debug_fs_variant(struct lp_fragment_shader_variant *variant)
    nir_print_shader(variant->shader->base.ir.nir, stderr);
    dump_fs_variant_key(&variant->key);
    debug_printf("variant->opaque = %u\n", variant->opaque);
-   debug_printf("variant->potentially_opaque = %u\n", variant->potentially_opaque);
    debug_printf("variant->blit = %u\n", variant->blit);
    debug_printf("shader->kind = %s\n", lp_debug_fs_kind(variant->shader->kind));
    debug_printf("\n");
@@ -3907,24 +3906,6 @@ generate_variant(struct llvmpipe_context *lp,
          !key->blend.rt[0].blend_enable
          ? true : false;
 
-   variant->potentially_opaque =
-         no_kill &&
-         !key->blend.logicop_enable &&
-         key->blend.rt[0].blend_enable &&
-         key->blend.rt[0].rgb_func == PIPE_BLEND_ADD &&
-         key->blend.rt[0].rgb_dst_factor == PIPE_BLENDFACTOR_INV_SRC_ALPHA &&
-         key->blend.rt[0].alpha_func == key->blend.rt[0].rgb_func &&
-         key->blend.rt[0].alpha_dst_factor == key->blend.rt[0].rgb_dst_factor &&
-         shader->base.type == PIPE_SHADER_IR_TGSI &&
-         /*
-          * FIXME: for NIR, all of the fields of info.xxx (except info.base)
-          * are zeros, hence shader analysis (here and elsewhere) using these
-          * bits cannot work and will silently fail (cbuf is the only pointer
-          * field, hence causing a crash).
-          */
-         shader->info.cbuf[0][3].file != TGSI_FILE_NULL
-         ? true : false;
-
    /* We only care about opaque blits for now */
    if (variant->opaque &&
        (shader->kind == LP_FS_KIND_BLIT_RGBA ||
@@ -3969,6 +3950,7 @@ generate_variant(struct llvmpipe_context *lp,
          !key->depth.enabled &&
          !key->depth.depth_bounds_test &&
          !nir->info.fs.uses_discard &&
+         !nir->info.fs.uses_fbfetch_output &&
          !key->blend.logicop_enable &&
          (key->cbuf_format[0] == PIPE_FORMAT_B8G8R8A8_UNORM ||
           key->cbuf_format[0] == PIPE_FORMAT_B8G8R8X8_UNORM ||

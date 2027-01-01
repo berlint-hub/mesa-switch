@@ -115,6 +115,11 @@ msm_device_init(struct tu_device *dev)
 static void
 msm_device_finish(struct tu_device *dev)
 {
+   if (dev->vm_bind_fence_fd != -1) {
+      close(dev->vm_bind_fence_fd);
+      dev->vm_bind_fence_fd = -1;
+   }
+
    close(dev->fd);
 }
 
@@ -1438,7 +1443,6 @@ tu_knl_drm_msm_load(struct tu_instance *instance,
    device->sync_types[2] = NULL;
 
    device->heap.size = tu_get_system_heap_size(device);
-   device->heap.used = 0u;
    device->heap.flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
 
    instance->knl = &msm_knl_funcs;

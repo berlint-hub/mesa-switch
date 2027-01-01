@@ -763,7 +763,7 @@ radv_dump_queue_state(struct radv_queue *queue, const char *dump_dir, const char
                found = true;
             }
 
-            struct radv_shader *shader = radv_find_shader(device, waves[0].pc);
+            struct radv_shader *shader = radv_find_shader(device, waves[i].pc);
             if (shader) {
                radv_dump_annotated_shader(shader, shader->info.stage, waves, num_waves, f);
                if (waves[i].matched)
@@ -1109,11 +1109,10 @@ radv_check_gpu_hangs(struct radv_queue *queue, const struct radv_winsys_submit_i
 
       report = ralloc_strdup(NULL, "========== RADV GPU hang report ==========\n");
       for (uint32_t i = 0; i < RADV_DEVICE_FAULT_CHUNK_COUNT; i++) {
-         if (!chunks[i].size)
-            continue;
-
-         ralloc_asprintf_append(&report, "\n========== %s ==========\n", chunks[i].name);
-         ralloc_asprintf_append(&report, "%s", chunks[i].ptr);
+         if (chunks[i].size) {
+            ralloc_asprintf_append(&report, "\n========== %s ==========\n", chunks[i].name);
+            ralloc_asprintf_append(&report, "%s", chunks[i].ptr);
+         }
 
          free(chunks[i].ptr);
       }

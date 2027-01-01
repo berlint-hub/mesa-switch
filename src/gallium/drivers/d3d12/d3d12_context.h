@@ -101,6 +101,9 @@ enum d3d12_binding_type {
    D3D12_NUM_BINDING_TYPES
 };
 
+/* All binding types except D3D12_BINDING_STATE_VARS use a descriptor table. */
+#define D3D12_NUM_DESCRIPTOR_TABLES_PER_STAGE (D3D12_NUM_BINDING_TYPES - 1)
+
 struct d3d12_sampler_state {
    struct d3d12_descriptor_handle handle, handle_without_shadow;
    bool is_integer_texture;
@@ -381,6 +384,15 @@ d3d12_draw_vbo(struct pipe_context *pctx,
                const struct pipe_draw_indirect_info *indirect,
                const struct pipe_draw_start_count_bias *draws,
                unsigned num_draws);
+
+bool
+d3d12_prepare_compute_transform(struct d3d12_context *ctx,
+                                struct d3d12_shader_selector *cs,
+                                bool indirect);
+
+bool
+d3d12_launch_grid_internal(struct d3d12_context *ctx,
+                           const struct pipe_grid_info *info);
 
 void
 d3d12_launch_grid(struct pipe_context *pctx,

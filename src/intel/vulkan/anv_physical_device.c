@@ -501,14 +501,8 @@ get_device_extensions(const struct anv_physical_device *device,
       .KHR_video_encode_h264                 = VIDEO_CODEC_H264ENC && video_encode_enabled,
       .KHR_video_encode_h265                 = device->info.ver >= 12 && VIDEO_CODEC_H265ENC && video_encode_enabled,
       .KHR_video_encode_av1                  = device->info.verx10 == 125 && VIDEO_CODEC_AV1ENC && video_encode_enabled,
-      .KHR_video_maintenance1                = (video_decode_enabled &&
-                                               (VIDEO_CODEC_H264DEC || VIDEO_CODEC_H265DEC)) ||
-                                               (video_encode_enabled &&
-                                               (VIDEO_CODEC_H264ENC || VIDEO_CODEC_H265ENC)),
-      .KHR_video_maintenance2                = (video_decode_enabled &&
-                                               (VIDEO_CODEC_H264DEC || VIDEO_CODEC_H265DEC)) ||
-                                               (video_encode_enabled &&
-                                               (VIDEO_CODEC_H264ENC || VIDEO_CODEC_H265ENC)),
+      .KHR_video_maintenance1                = video_decode_enabled || video_encode_enabled,
+      .KHR_video_maintenance2                = video_decode_enabled || video_encode_enabled,
       .KHR_vulkan_memory_model               = true,
       .KHR_workgroup_memory_explicit_layout  = true,
       .KHR_zero_initialize_workgroup_memory  = true,
@@ -1593,6 +1587,9 @@ get_properties(const struct anv_physical_device *pdevice,
 
    const bool has_sparse_or_fake = pdevice->sparse_type != ANV_SPARSE_TYPE_NOT_SUPPORTED;
    const bool sparse_uses_trtt = pdevice->sparse_type == ANV_SPARSE_TYPE_TRTT;
+   const bool sparse_has_non_resident_strict = has_sparse_or_fake &&
+      (pdevice->info.has_lsc || pdevice->sparse_type == ANV_SPARSE_TYPE_FAKE ||
+       pdevice->drirc.features.force_non_resident_strict);
 
    uint64_t sparse_addr_space_size =
       !has_sparse_or_fake ? 0 :
@@ -1754,7 +1751,7 @@ get_properties(const struct anv_physical_device *pdevice,
                                                         pdevice->info.ver < 20,
       .sparseResidencyStandard3DBlockShape = has_sparse_or_fake,
       .sparseResidencyAlignedMipSize = false,
-      .sparseResidencyNonResidentStrict = has_sparse_or_fake,
+      .sparseResidencyNonResidentStrict = sparse_has_non_resident_strict,
 
       /* VK_KHR_cooperative_matrix */
       .cooperativeMatrixSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT,
@@ -3018,6 +3015,15 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
    int master_fd = -1;
    int ret;
 
+   /* We always open the render node, for native and virtio devices alike.
+    * libdrm leaves the path of a missing node as an empty string, so check
+    * for it before calling open(); otherwise display-only devices (e.g. a
+    * BMC with only a primary node) trigger a spurious
+    * "Unable to open device" warning.
+    */
+   if (!(drm_device->available_nodes & (1 << DRM_NODE_RENDER)))
+      return VK_ERROR_INCOMPATIBLE_DRIVER;
+
    fd = open(path, O_RDWR | O_CLOEXEC);
    if (fd < 0) {
       if (errno == ENOMEM) {
@@ -3036,8 +3042,7 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
 
    bool is_virtio = ret > 0;
    if (!is_virtio) {
-      if (!(drm_device->available_nodes & (1 << DRM_NODE_RENDER)) ||
-         drm_device->bustype != DRM_BUS_PCI ||
+      if (drm_device->bustype != DRM_BUS_PCI ||
          drm_device->deviceinfo.pci->vendor_id != 0x8086) {
          result = VK_ERROR_INCOMPATIBLE_DRIVER;
          goto fail_fd;

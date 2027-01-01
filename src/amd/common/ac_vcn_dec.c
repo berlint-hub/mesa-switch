@@ -1117,6 +1117,10 @@ build_avc_msg(struct cmd_buffer *cmd_buf, struct ac_video_dec_decode_cmd *cmd, r
    rvcn_dec_avc_its_t *its = cmd_buf->it_probs_ptr;
    rvcn_dec_message_avc_t msg = {0};
 
+   uint32_t bit_depth = MAX2(avc->bit_depth_luma_minus8, avc->bit_depth_chroma_minus8) + 8;
+   if (bit_depth > cmd_buf->dec->base.param.max_bit_depth)
+      return 0;
+
    msg.sps_info_flags |= avc->sps_flags.direct_8x8_inference_flag
                          << RDECODE_SPS_INFO_H264_DIRECT_8X8_INFERENCE_FLAG_SHIFT;
    msg.sps_info_flags |= avc->pic_flags.mbaff_frame_flag
@@ -1200,6 +1204,10 @@ build_hevc_msg(struct cmd_buffer *cmd_buf, struct ac_video_dec_decode_cmd *cmd, 
    struct ac_video_dec_hevc *hevc = &cmd->codec_param.hevc;
    rvcn_dec_hevc_its_t *its = cmd_buf->it_probs_ptr;
    rvcn_dec_message_hevc_t msg = {0};
+
+   uint32_t bit_depth = MAX2(hevc->bit_depth_luma_minus8, hevc->bit_depth_chroma_minus8) + 8;
+   if (bit_depth > cmd_buf->dec->base.param.max_bit_depth)
+      return 0;
 
    msg.sps_info_flags |= hevc->sps_flags.scaling_list_enabled_flag << 0;
    msg.sps_info_flags |= hevc->sps_flags.amp_enabled_flag << 1;
@@ -1320,6 +1328,10 @@ build_vp9_msg(struct cmd_buffer *cmd_buf, struct ac_video_dec_decode_cmd *cmd, r
 
    /* Only 10 bit is supported for Profile 2 */
    if (vp9->bit_depth_chroma_minus8 > 2 || vp9->bit_depth_luma_minus8 > 2)
+      return 0;
+
+   uint32_t bit_depth = MAX2(vp9->bit_depth_luma_minus8, vp9->bit_depth_chroma_minus8) + 8;
+   if (bit_depth > cmd_buf->dec->base.param.max_bit_depth)
       return 0;
 
    msg.frame_header_flags |= (vp9->frame_type
@@ -1467,6 +1479,9 @@ build_av1_msg(struct cmd_buffer *cmd_buf, struct ac_video_dec_decode_cmd *cmd, r
    struct ac_video_dec_av1 *av1 = &cmd->codec_param.av1;
    rvcn_dec_av1_segment_fg_t *seg_fg = cmd_buf->it_probs_ptr;
    rvcn_dec_message_av1_t msg = {0};
+
+   if (av1->bit_depth > cmd_buf->dec->base.param.max_bit_depth)
+      return 0;
 
    /* Only 4:2:0 is supported for Profile 2 */
    if (!av1->color_config_flags.subsampling_x || !av1->color_config_flags.subsampling_y)
@@ -1985,13 +2000,13 @@ vcn_build_decode_cmd(struct ac_video_dec *decoder, struct ac_video_dec_decode_cm
       index_codec->message_id = RDECODE_MESSAGE_AVC;
       codec_size = build_avc_msg(&cmd_buf, cmd, codec);
       ref_id_list = cmd->codec_param.avc.ref_frame_id_list;
-      ref_id_size = cmd->codec_param.avc.curr_pic_ref_frame_num;
+      ref_id_size = MIN2(cmd->codec_param.avc.max_num_ref_frames, H264_MAX_NUM_REF_PICS);
       break;
    case AC_VIDEO_CODEC_HEVC:
       index_codec->message_id = RDECODE_MESSAGE_HEVC;
       codec_size = build_hevc_msg(&cmd_buf, cmd, codec);
       ref_id_list = cmd->codec_param.hevc.ref_pic_id_list;
-      ref_id_size = cmd->codec_param.hevc.sps_max_dec_pic_buffering_minus1 + 1;
+      ref_id_size = MIN2(cmd->codec_param.hevc.sps_max_dec_pic_buffering_minus1 + 1, H265_MAX_NUM_REF_PICS);
       break;
    case AC_VIDEO_CODEC_VP9:
       index_codec->message_id = RDECODE_MESSAGE_VP9;

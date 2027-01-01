@@ -171,6 +171,7 @@ color_outputs_need_ps_epilog(const struct vk_graphics_pipeline_state *state,
    if (BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_CB_BLEND_ENABLES) ||
        BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_CB_WRITE_MASKS) ||
        BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_CB_BLEND_EQUATIONS) ||
+       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_CB_LOGIC_OP_ENABLE) ||
        BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_ALPHA_TO_ONE_ENABLE))
       return true;
 
@@ -1574,7 +1575,7 @@ radv_pipeline_generate_ps_epilog_key(const struct radv_compiler_info *compiler_i
          if (!((ps_epilog.color_blend_enable >> i) & 0x1u))
             continue;
 
-         if (i == 0 && radv_can_enable_dual_src(&state->cb->attachments[i])) {
+         if (i == 0 && !state->cb->logic_op_enable && radv_can_enable_dual_src(&state->cb->attachments[i])) {
             ps_epilog.mrt0_is_dual_src = true;
          }
 
@@ -3173,7 +3174,7 @@ radv_pipeline_init_extra(struct radv_graphics_pipeline *pipeline, const VkGraphi
 
 bool
 radv_needs_null_export_workaround(const struct radv_device *device, const struct radv_shader *ps,
-                                  unsigned custom_blend_mode)
+                                  const struct radv_shader_part *ps_epilog, unsigned custom_blend_mode)
 {
    const struct radv_physical_device *pdev = radv_device_physical(device);
    const enum amd_gfx_level gfx_level = pdev->info.gfx_level;
@@ -3204,9 +3205,13 @@ radv_needs_null_export_workaround(const struct radv_device *device, const struct
     * fbfetch Z/S reads via input attachments expect pre-depth values (late-Z) to be returned but
     * Z_ORDER has no effect without any exports.
     */
-   return (gfx_level <= GFX9 || ps->info.ps.can_discard || ps->info.ps.pops || ps->info.ps.uses_fbfetch_output ||
+   const uint32_t z_format = ps_epilog ? ps_epilog->spi_shader_z_format : ps->regs.ps.spi_shader_z_format;
+   const bool can_discard =
+      ps->info.ps.can_discard || (ps_epilog && ps_epilog->key.ps.lower_1bit_sample_mask_to_discard);
+
+   return (gfx_level <= GFX9 || can_discard || ps->info.ps.pops || ps->info.ps.uses_fbfetch_output ||
            (custom_blend_mode == V_028808_CB_DCC_DECOMPRESS_GFX11 && gfx_level >= GFX11)) &&
-          !radv_ps_writes_mrtz(&ps->info);
+          !z_format;
 }
 
 static VkResult

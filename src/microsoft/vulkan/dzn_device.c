@@ -72,6 +72,8 @@ const VkExternalMemoryHandleTypeFlags opaque_external_flag =
 static const struct vk_instance_extension_table instance_extensions = {
    .KHR_get_physical_device_properties2      = true,
    .KHR_device_group_creation                = true,
+   .KHR_external_memory_capabilities         = true,
+   .KHR_external_semaphore_capabilities      = true,
 #ifdef DZN_USE_WSI_PLATFORM
    .KHR_surface                              = true,
    .KHR_get_surface_capabilities2            = true,
@@ -1080,8 +1082,15 @@ dzn_physical_device_get_properties(const struct dzn_physical_device *pdev,
       /* VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT */
       .maxVertexAttribDivisor = UINT32_MAX,
 
-      /* VkPhysicalDeviceExternalMemoryHostPropertiesEXT */
-      .minImportedHostPointerAlignment = 65536,
+      /* VkPhysicalDeviceExternalMemoryHostPropertiesEXT
+       *
+       * Heaps opened from a host address are cross-adapter heaps. D3D12
+       * requires resources placed in cross-adapter heaps to use the default
+       * 64KB placement alignment, and a 4KB-aligned address gives the heap
+       * only 4KB alignment, after which CreatePlacedResource() rejects every
+       * buffer or linear image. So 64KB really is the minimum here.
+       */
+      .minImportedHostPointerAlignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT,
 
       /* VkPhysicalDeviceLayeredDriverPropertiesMSFT */
       .underlyingAPI = VK_LAYERED_DRIVER_UNDERLYING_API_D3D12_MSFT,
@@ -1208,13 +1217,35 @@ fail_clean:
 }
 
 static DXGI_FORMAT
-dzn_get_most_capable_format_for_casting(VkFormat format, VkImageCreateFlags create_flags)
+dzn_get_most_capable_format_for_casting(const struct dzn_physical_device *pdev,
+                                        VkFormat format,
+                                        VkImageCreateFlags create_flags,
+                                        DXGI_FORMAT base_format)
 {
    enum pipe_format pfmt = vk_format_to_pipe_format(format);
    bool block_compressed = util_format_is_compressed(pfmt);
    if (block_compressed &&
        !(create_flags & VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT))
-      return dzn_image_get_dxgi_format(NULL, format, 0, 0);
+      return base_format;
+
+   if (!dzn_physical_device_supports_relaxed_format_casting(pdev)) {
+      switch (dzn_get_typeless_dxgi_format(base_format)) {
+      case DXGI_FORMAT_R32G32B32A32_TYPELESS: return DXGI_FORMAT_R32G32B32A32_FLOAT;
+      case DXGI_FORMAT_R32G32B32_TYPELESS: return DXGI_FORMAT_R32G32B32_FLOAT;
+      case DXGI_FORMAT_R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+      case DXGI_FORMAT_R32G32_TYPELESS: return DXGI_FORMAT_R32G32_FLOAT;
+      case DXGI_FORMAT_R10G10B10A2_TYPELESS: return DXGI_FORMAT_R10G10B10A2_UNORM;
+      case DXGI_FORMAT_R8G8B8A8_TYPELESS: return DXGI_FORMAT_R8G8B8A8_UNORM;
+      case DXGI_FORMAT_R16G16_TYPELESS: return DXGI_FORMAT_R16G16_FLOAT;
+      case DXGI_FORMAT_R32_TYPELESS: return DXGI_FORMAT_R32_FLOAT;
+      case DXGI_FORMAT_R8G8_TYPELESS: return DXGI_FORMAT_R8G8_UNORM;
+      case DXGI_FORMAT_R16_TYPELESS: return DXGI_FORMAT_R16_FLOAT;
+      case DXGI_FORMAT_R8_TYPELESS: return DXGI_FORMAT_R8_UNORM;
+      case DXGI_FORMAT_B8G8R8A8_TYPELESS: return DXGI_FORMAT_B8G8R8A8_UNORM;
+      default: return base_format;
+      }
+   }
+
    unsigned blksz = util_format_get_blocksize(pfmt);
    switch (blksz) {
    case 1: return DXGI_FORMAT_R8_UNORM;
@@ -1223,7 +1254,7 @@ dzn_get_most_capable_format_for_casting(VkFormat format, VkImageCreateFlags crea
    case 8: return DXGI_FORMAT_R32G32_FLOAT;
    case 12: return DXGI_FORMAT_R32G32B32_FLOAT;
    case 16: return DXGI_FORMAT_R32G32B32A32_FLOAT;
-   default: UNREACHABLE("Unsupported format bit size");;
+   default: UNREACHABLE("Unsupported format bit size");
    }
 }
 
@@ -1253,8 +1284,12 @@ dzn_physical_device_get_format_support(struct dzn_physical_device *pdev,
     * we can do this by just picking a single most-capable format to query
     * the support for, instead of the originally requested format. */
    if (aspects == 0 && dfmt_info.Format != DXGI_FORMAT_UNKNOWN &&
-       (create_flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT)) {
-      dfmt_info.Format = dzn_get_most_capable_format_for_casting(format, create_flags);
+       (create_flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT) &&
+       (create_flags & (VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
+                        VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT))) {
+      dfmt_info.Format =
+         dzn_get_most_capable_format_for_casting(pdev, format, create_flags,
+                                                 dfmt_info.Format);
    }
 
    ASSERTED HRESULT hres =
@@ -1517,13 +1552,21 @@ dzn_physical_device_get_image_format_properties(struct dzn_physical_device *pdev
        vk_format_is_depth_or_stencil(info->format))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
+   bool relaxed_casting =
+      dzn_physical_device_supports_relaxed_format_casting(pdev);
+   if ((info->flags & VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT) &&
+       !relaxed_casting)
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+
    D3D12_FEATURE_DATA_FORMAT_SUPPORT dfmt_info =
       dzn_physical_device_get_format_support(pdev, info->format, info->flags);
    if (dfmt_info.Format == DXGI_FORMAT_UNKNOWN)
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
    bool is_bgra4 = info->format == VK_FORMAT_B4G4R4A4_UNORM_PACK16 &&
-      !(info->flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT);
+      !((info->flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT) &&
+        (info->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) &&
+        relaxed_casting);
 
    if ((info->type == VK_IMAGE_TYPE_1D && !(dfmt_info.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE1D)) ||
        (info->type == VK_IMAGE_TYPE_2D && !(dfmt_info.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D)) ||
@@ -1536,13 +1579,21 @@ dzn_physical_device_get_image_format_properties(struct dzn_physical_device *pdev
    if (vk_format_is_block_compressed(info->format) && info->type == VK_IMAGE_TYPE_1D)
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
-   if ((usage & VK_IMAGE_USAGE_SAMPLED_BIT) &&
-       /* Note: format support for SAMPLED is not necessarily accurate for integer formats */
+   /* Match dzn_physical_device_get_format_properties(): SHADER_LOAD is required
+    * for sampled (SHADER_SAMPLE excludes ints), storage, and attachment usages.
+    */
+   if ((usage & (VK_IMAGE_USAGE_SAMPLED_BIT |
+                 VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
+                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                 VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                 VK_IMAGE_USAGE_STORAGE_BIT)) &&
        !(dfmt_info.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_LOAD))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
    if ((usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) &&
-       (!(dfmt_info.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_LOAD) || is_bgra4))
+       (!(dfmt_info.Support1 & (D3D12_FORMAT_SUPPORT1_RENDER_TARGET |
+                                D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL)) ||
+        is_bgra4))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
    if ((usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
@@ -1614,19 +1665,12 @@ dzn_physical_device_get_image_format_properties(struct dzn_physical_device *pdev
    if (info->tiling != VK_IMAGE_TILING_LINEAR &&
        info->type == VK_IMAGE_TYPE_2D &&
        !(info->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) &&
+       !vk_format_is_block_compressed(info->format) &&
        (dfmt_info.Support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD) &&
        !is_bgra4 &&
        !(usage & VK_IMAGE_USAGE_STORAGE_BIT)) {
       for (uint32_t s = VK_SAMPLE_COUNT_2_BIT; s < VK_SAMPLE_COUNT_64_BIT; s <<= 1) {
-         D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS ms_info = {
-            .Format = dfmt_info.Format,
-            .SampleCount = s,
-         };
-
-         HRESULT hres =
-            ID3D12Device1_CheckFeatureSupport(pdev->dev, D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS,
-                                     &ms_info, sizeof(ms_info));
-         if (!FAILED(hres) && ms_info.NumQualityLevels > 0)
+         if (dzn_dxgi_format_supports_msaa(pdev, dfmt_info.Format, s))
             properties->imageFormatProperties.sampleCounts |= s;
       }
    }
@@ -2025,6 +2069,16 @@ dzn_EnumerateInstanceLayerProperties(uint32_t *pPropertyCount,
 }
 
 static VkResult
+dzn_queue_error(struct dzn_device *device)
+{
+   VkResult status = vk_device_check_status(&device->vk);
+   if (status != VK_SUCCESS)
+      return status;
+
+   return vk_error(device, VK_ERROR_UNKNOWN);
+}
+
+static VkResult
 dzn_queue_sync_wait(struct dzn_queue *queue, const struct vk_sync_wait *wait)
 {
    if (wait->sync->type == &vk_sync_dummy_type)
@@ -2039,7 +2093,7 @@ dzn_queue_sync_wait(struct dzn_queue *queue, const struct vk_sync_wait *wait)
    assert(sync->fence != NULL);
 
    if (value > 0 && FAILED(ID3D12CommandQueue_Wait(queue->cmdqueue, sync->fence, value)))
-      return vk_error(device, VK_ERROR_UNKNOWN);
+      return dzn_queue_error(device);
 
    return VK_SUCCESS;
 }
@@ -2060,7 +2114,7 @@ dzn_queue_sync_signal(struct dzn_queue *queue, const struct vk_sync_signal *sign
    assert(sync->fence != NULL);
 
    if (FAILED(ID3D12CommandQueue_Signal(queue->cmdqueue, sync->fence, value)))
-      return vk_error(device, VK_ERROR_UNKNOWN);
+      return dzn_queue_error(device);
 
    return VK_SUCCESS;
 }
@@ -2109,7 +2163,7 @@ dzn_queue_submit(struct vk_queue *q,
 
       util_dynarray_foreach(&cmd_buffer->events.signal, struct dzn_cmd_event_signal, evt) {
          if (FAILED(ID3D12CommandQueue_Signal(queue->cmdqueue, evt->event->fence, evt->value ? 1 : 0)))
-            return vk_error(device, VK_ERROR_UNKNOWN);
+            return dzn_queue_error(device);
       }
 
       util_dynarray_foreach(&cmd_buffer->queries.signal, struct dzn_cmd_buffer_query_range, range) {
@@ -2127,13 +2181,16 @@ dzn_queue_submit(struct vk_queue *q,
    for (uint32_t i = 0; i < info->signal_count; i++) {
       result = dzn_queue_sync_signal(queue, &info->signals[i]);
       if (result != VK_SUCCESS)
-         return vk_error(device, VK_ERROR_UNKNOWN);
+         return result;
    }
 
    if (FAILED(ID3D12CommandQueue_Signal(queue->cmdqueue, queue->fence, ++queue->fence_point)))
-      return vk_error(device, VK_ERROR_UNKNOWN);
+      return dzn_queue_error(device);
 
-   return VK_SUCCESS;
+   /* D3D12 CommandQueue Wait/Signal may still return S_OK on a removed
+    * device, so query device status explicitly after submitting.
+    */
+   return vk_device_check_status(&device->vk);
 }
 
 static void
@@ -2289,6 +2346,43 @@ dzn_device_check_status(struct vk_device *dev)
       return vk_device_set_lost(&device->vk, "D3D12 device removed");
 
    return VK_SUCCESS;
+}
+
+static void
+dzn_device_check_hr(struct dzn_device *device, HRESULT hr)
+{
+   if (hr == DXGI_ERROR_DEVICE_REMOVED ||
+       hr == DXGI_ERROR_DEVICE_RESET ||
+       hr == DXGI_ERROR_DEVICE_HUNG)
+      vk_device_set_lost(&device->vk, "D3D12 device removed");
+}
+
+static bool
+dzn_device_needs_bindless(const struct vk_device *vk)
+{
+   const struct vk_features *f = &vk->enabled_features;
+
+   return f->descriptorIndexing ||
+          f->shaderUniformBufferArrayNonUniformIndexing ||
+          f->shaderSampledImageArrayNonUniformIndexing ||
+          f->shaderStorageBufferArrayNonUniformIndexing ||
+          f->shaderStorageImageArrayNonUniformIndexing ||
+          f->shaderInputAttachmentArrayNonUniformIndexing ||
+          f->shaderUniformTexelBufferArrayNonUniformIndexing ||
+          f->shaderStorageTexelBufferArrayNonUniformIndexing ||
+          f->descriptorBindingUniformBufferUpdateAfterBind ||
+          f->descriptorBindingSampledImageUpdateAfterBind ||
+          f->descriptorBindingStorageImageUpdateAfterBind ||
+          f->descriptorBindingStorageBufferUpdateAfterBind ||
+          f->descriptorBindingUniformTexelBufferUpdateAfterBind ||
+          f->descriptorBindingStorageTexelBufferUpdateAfterBind ||
+          f->descriptorBindingUpdateUnusedWhilePending ||
+          f->descriptorBindingPartiallyBound ||
+          f->descriptorBindingVariableDescriptorCount ||
+          f->runtimeDescriptorArray ||
+          f->bufferDeviceAddress ||
+          vk->enabled_extensions.EXT_descriptor_indexing ||
+          vk->enabled_extensions.EXT_buffer_device_address;
 }
 
 static VkResult
@@ -2460,10 +2554,7 @@ dzn_device_create(struct dzn_physical_device *pdev,
 
    device->support_static_samplers = true;
    device->bindless = (instance->debug_flags & DZN_DEBUG_BINDLESS) != 0 ||
-      device->vk.enabled_features.descriptorIndexing ||
-      device->vk.enabled_extensions.EXT_descriptor_indexing ||
-      device->vk.enabled_features.bufferDeviceAddress ||
-      device->vk.enabled_extensions.EXT_buffer_device_address;
+      dzn_device_needs_bindless(&device->vk);
 
    if (device->bindless) {
       uint32_t sampler_count = MIN2(pdev->options19.MaxSamplerDescriptorHeapSize, 4000);
@@ -2643,10 +2734,10 @@ dzn_device_memory_create(struct dzn_device *device,
 
    VkExternalMemoryHandleTypeFlags export_flags = 0;
    HANDLE import_handle = NULL;
+   const wchar_t *import_name = NULL;
    bool imported_from_d3d11 = false;
    void *host_pointer = NULL;
 #ifdef _WIN32
-   const wchar_t *import_name = NULL;
    const VkExportMemoryWin32HandleInfoKHR *win32_export = NULL;
 #endif
    vk_foreach_struct_const(sType, ext, pAllocateInfo->pNext) {
@@ -2778,17 +2869,7 @@ dzn_device_memory_create(struct dzn_device *device,
    }
 
    VkResult error = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-
-#ifdef _WIN32
-   HANDLE handle_from_name = NULL;
-   if (import_name) {
-      if (FAILED(ID3D12Device_OpenSharedHandleByName(device->dev, import_name, GENERIC_ALL, &handle_from_name))) {
-         error = VK_ERROR_INVALID_EXTERNAL_HANDLE;
-         goto cleanup;
-      }
-      import_handle = handle_from_name;
-   }
-#endif
+   HRESULT hr = S_OK;
 
    if (host_pointer) {
       error = VK_ERROR_INVALID_EXTERNAL_HANDLE;
@@ -2797,7 +2878,16 @@ dzn_device_memory_create(struct dzn_device *device,
       if (!device->dev13)
          goto cleanup;
 
-      if (FAILED(ID3D12Device13_OpenExistingHeapFromAddress1(device->dev13, host_pointer, heap_desc.SizeInBytes, &IID_ID3D12Heap, (void**)&mem->heap)))
+      /* heap_desc.SizeInBytes has been rounded up to the heap alignment,
+       * which is 4MB for large non-dedicated allocations. Ask D3D12 to wrap
+       * exactly the range the application handed over instead.
+       */
+      hr = ID3D12Device13_OpenExistingHeapFromAddress1(device->dev13,
+                                                       host_pointer,
+                                                       mem->size,
+                                                       &IID_ID3D12Heap,
+                                                       (void**)&mem->heap);
+      if (FAILED(hr))
          goto cleanup;
 
       D3D12_HEAP_DESC desc = dzn_ID3D12Heap_GetDesc(mem->heap);
@@ -2814,12 +2904,29 @@ dzn_device_memory_create(struct dzn_device *device,
 #else
       goto cleanup;
 #endif
-   } else if (import_handle) {
+   } else if (import_handle || import_name) {
       error = VK_ERROR_INVALID_EXTERNAL_HANDLE;
-      if (image || buffer) {
-         if (FAILED(ID3D12Device_OpenSharedHandle(device->dev, import_handle, &IID_ID3D12Resource, (void **)&mem->dedicated_res)))
+#ifdef _WIN32
+      HANDLE handle_from_name = NULL;
+      if (import_name) {
+         hr = ID3D12Device_OpenSharedHandleByName(device->dev, import_name, GENERIC_ALL, &handle_from_name);
+         if (FAILED(hr))
             goto cleanup;
+         import_handle = handle_from_name;
+      }
+#endif
+      if (image || buffer)
+         hr = ID3D12Device_OpenSharedHandle(device->dev, import_handle, &IID_ID3D12Resource, (void **)&mem->dedicated_res);
+      else
+         hr = ID3D12Device_OpenSharedHandle(device->dev, import_handle, &IID_ID3D12Heap, (void **)&mem->heap);
+#ifdef _WIN32
+      if (handle_from_name)
+         CloseHandle(handle_from_name);
+#endif
+      if (FAILED(hr))
+         goto cleanup;
 
+      if (image || buffer) {
          /* Verify compatibility */
          D3D12_RESOURCE_DESC desc = dzn_ID3D12Resource_GetDesc(mem->dedicated_res);
          D3D12_HEAP_PROPERTIES opened_props = { 0 };
@@ -2852,9 +2959,6 @@ dzn_device_memory_create(struct dzn_device *device,
          else if ((heap_desc.Flags & D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES) && !(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET))
             goto cleanup;
       } else {
-         if (FAILED(ID3D12Device_OpenSharedHandle(device->dev, import_handle, &IID_ID3D12Heap, (void **)&mem->heap)))
-            goto cleanup;
-
          D3D12_HEAP_DESC desc = dzn_ID3D12Heap_GetDesc(mem->heap);
          if (desc.Properties.Type != D3D12_HEAP_TYPE_CUSTOM)
             desc.Properties = dzn_ID3D12Device4_GetCustomHeapProperties(device->dev, 0, desc.Properties.Type);
@@ -2880,34 +2984,38 @@ dzn_device_memory_create(struct dzn_device *device,
             .Layout = image->desc.Layout,
             .Flags = image->desc.Flags,
          };
-         if (FAILED(ID3D12Device10_CreateCommittedResource3(device->dev10, &heap_desc.Properties,
-                                                            heap_desc.Flags, &desc,
-                                                            D3D12_BARRIER_LAYOUT_COMMON,
-                                                            NULL, NULL,
-                                                            image->castable_format_count,
-                                                            image->castable_formats,
-                                                            &IID_ID3D12Resource,
-                                                            (void **)&mem->dedicated_res)))
-            goto cleanup;
-      } else if (FAILED(ID3D12Device1_CreateCommittedResource(device->dev, &heap_desc.Properties,
-                                                              heap_desc.Flags, &image->desc,
-                                                              D3D12_RESOURCE_STATE_COMMON,
-                                                              NULL,
-                                                              &IID_ID3D12Resource,
-                                                              (void **)&mem->dedicated_res)))
+         hr = ID3D12Device10_CreateCommittedResource3(device->dev10, &heap_desc.Properties,
+                                                      heap_desc.Flags, &desc,
+                                                      D3D12_BARRIER_LAYOUT_COMMON,
+                                                      NULL, NULL,
+                                                      image->castable_format_count,
+                                                      image->castable_formats,
+                                                      &IID_ID3D12Resource,
+                                                      (void **)&mem->dedicated_res);
+      } else {
+         hr = ID3D12Device1_CreateCommittedResource(device->dev, &heap_desc.Properties,
+                                                    heap_desc.Flags, &image->desc,
+                                                    D3D12_RESOURCE_STATE_COMMON,
+                                                    NULL,
+                                                    &IID_ID3D12Resource,
+                                                    (void **)&mem->dedicated_res);
+      }
+      if (FAILED(hr))
          goto cleanup;
    } else if (buffer) {
-      if (FAILED(ID3D12Device1_CreateCommittedResource(device->dev, &heap_desc.Properties,
-                                                       heap_desc.Flags, &buffer->desc,
-                                                       D3D12_RESOURCE_STATE_COMMON,
-                                                       NULL,
-                                                       &IID_ID3D12Resource,
-                                                       (void **)&mem->dedicated_res)))
+      hr = ID3D12Device1_CreateCommittedResource(device->dev, &heap_desc.Properties,
+                                                 heap_desc.Flags, &buffer->desc,
+                                                 D3D12_RESOURCE_STATE_COMMON,
+                                                 NULL,
+                                                 &IID_ID3D12Resource,
+                                                 (void **)&mem->dedicated_res);
+      if (FAILED(hr))
          goto cleanup;
    } else {
-      if (FAILED(ID3D12Device1_CreateHeap(device->dev, &heap_desc,
-                                          &IID_ID3D12Heap,
-                                          (void **)&mem->heap)))
+      hr = ID3D12Device1_CreateHeap(device->dev, &heap_desc,
+                                    &IID_ID3D12Heap,
+                                    (void **)&mem->heap);
+      if (FAILED(hr))
          goto cleanup;
    }
 
@@ -2931,11 +3039,11 @@ dzn_device_memory_create(struct dzn_device *device,
          res_desc.SampleDesc.Quality = 0;
          res_desc.Flags = D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
          res_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-         HRESULT hr = ID3D12Device1_CreatePlacedResource(device->dev, mem->heap, 0, &res_desc,
-                                                         D3D12_RESOURCE_STATE_COMMON,
-                                                         NULL,
-                                                         &IID_ID3D12Resource,
-                                                         (void **)&mem->map_res);
+         hr = ID3D12Device1_CreatePlacedResource(device->dev, mem->heap, 0, &res_desc,
+                                                 D3D12_RESOURCE_STATE_COMMON,
+                                                 NULL,
+                                                 &IID_ID3D12Resource,
+                                                 (void **)&mem->map_res);
          if (FAILED(hr))
             goto cleanup;
       }
@@ -2952,8 +3060,9 @@ dzn_device_memory_create(struct dzn_device *device,
       const SECURITY_ATTRIBUTES *pAttributes = NULL;
       const wchar_t *name = NULL;
 #endif
-      if (FAILED(ID3D12Device_CreateSharedHandle(device->dev, shareable, pAttributes,
-                                                 dwAccess, name, &mem->export_handle)))
+      hr = ID3D12Device_CreateSharedHandle(device->dev, shareable, pAttributes,
+                                           dwAccess, name, &mem->export_handle);
+      if (FAILED(hr))
          goto cleanup;
    }
 
@@ -2961,11 +3070,9 @@ dzn_device_memory_create(struct dzn_device *device,
    return VK_SUCCESS;
 
 cleanup:
-#ifdef _WIN32
-   if (handle_from_name)
-      CloseHandle(handle_from_name);
-#endif
    dzn_device_memory_destroy(mem, pAllocator);
+   /* vkAllocateMemory cannot return VK_ERROR_DEVICE_LOST, only record it. */
+   dzn_device_check_hr(device, hr);
    return vk_error(device, error);
 }
 
@@ -3026,8 +3133,12 @@ dzn_MapMemory(VkDevice _device,
    range.Begin = offset;
    range.End = offset + size;
    void *map = NULL;
-   if (FAILED(ID3D12Resource_Map(mem->map_res, 0, &range, &map)))
+   HRESULT hr = ID3D12Resource_Map(mem->map_res, 0, &range, &map);
+   if (FAILED(hr)) {
+      /* vkMapMemory cannot return VK_ERROR_DEVICE_LOST, only record it. */
+      dzn_device_check_hr(device, hr);
       return vk_error(device, VK_ERROR_MEMORY_MAP_FAILED);
+   }
 
    mem->map = map;
    mem->map_size = size;

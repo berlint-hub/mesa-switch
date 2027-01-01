@@ -9,6 +9,7 @@
 #include "util/format/u_format.h"
 #include "util/format/u_format_rgtc.h"
 #include "util/format/u_format_zs.h"
+#include "util/libsync.h"
 #include "util/set.h"
 #include "util/u_drm.h"
 #include "util/u_inlines.h"
@@ -954,6 +955,14 @@ resource_transfer_map(struct pipe_context *pctx, struct pipe_resource *prsc,
          if (ret)
             return NULL;
       }
+
+      if (rsc->b.is_shared && ctx->in_fence_fd != -1) {
+         int timeout = (usage & PIPE_MAP_DONTBLOCK) ? 0 : -1;
+         if (sync_wait(ctx->in_fence_fd, timeout))
+            return NULL;
+         close(ctx->in_fence_fd);
+         ctx->in_fence_fd = -1;
+      }
    }
 
    return resource_transfer_map_unsync(pctx, prsc, level, usage, box, trans);
@@ -1812,6 +1821,7 @@ fd_resource_from_memobj(struct pipe_screen *pscreen,
 
    /* Share the bo with the memory object. */
    fd_resource_set_bo(rsc, fd_bo_ref(memobj->bo));
+   rsc->valid = true;
 
    return prsc;
 }

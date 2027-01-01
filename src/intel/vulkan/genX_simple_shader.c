@@ -383,11 +383,15 @@ genX(emit_simpler_shader_init_fragment)(struct anv_simple_shader *state)
    memcpy(&state->cmd_buffer->state.gfx.urb_cfg, &urb_cfg,
           sizeof(urb_cfg));
 
-   state->cmd_buffer->state.gfx.vb_dirty = BITFIELD_BIT(0);
-   state->cmd_buffer->state.gfx.dirty |= ~(ANV_CMD_DIRTY_INDEX_BUFFER |
-                                           ANV_CMD_DIRTY_XFB_ENABLE |
-                                           ANV_CMD_DIRTY_OCCLUSION_QUERY_ACTIVE |
-                                           ANV_CMD_DIRTY_INDEX_TYPE);
+   const uint32_t vb_dirty = BITFIELD_BIT(0);
+   const anv_cmd_dirty_mask_t dirty = ~(ANV_CMD_DIRTY_INDEX_BUFFER |
+                                        ANV_CMD_DIRTY_XFB_ENABLE |
+                                        ANV_CMD_DIRTY_OCCLUSION_QUERY_ACTIVE |
+                                        ANV_CMD_DIRTY_INDEX_TYPE);
+   state->cmd_buffer->state.gfx.vb_dirty |= vb_dirty;
+   state->cmd_buffer->state.gfx.vb_emitted |= vb_dirty;
+   state->cmd_buffer->state.gfx.dirty |= dirty;
+   state->cmd_buffer->state.gfx.emitted |= dirty;
    /* We're reprogramming push constants and also
     * Wa_22011440098/Wa_18022330953 force us to reprogram */
    state->cmd_buffer->state.push_constants_dirty |= VK_SHADER_STAGE_ALL_GRAPHICS;
@@ -827,17 +831,18 @@ genX(emit_simple_shader_dispatch)(struct anv_simple_shader *state,
          anv_batch_emit(batch, GENX(MEDIA_STATE_FLUSH), msf);
 #endif
       }
-   }
 
-   if (state->cmd_buffer) {
-      genX(cmd_buffer_post_dispatch_wa)(state->cmd_buffer);
-   } else {
-      /* TODO: switch to use INTEL_NEEDS_WA_14025112257 */
-      if (device->info->ver >= 20 &&
-          batch->engine_class == INTEL_ENGINE_CLASS_COMPUTE) {
-         genX(batch_emit_pipe_control)(batch, devinfo, GPGPU,
-                                       ANV_PIPE_STATE_CACHE_INVALIDATE_BIT,
-                                       "Wa_14025112257");
+      if (state->cmd_buffer) {
+         genX(cmd_buffer_post_dispatch_wa)(state->cmd_buffer);
+      } else {
+#if INTEL_NEEDS_WA_14025112257
+         if (device->info->ver >= 20 &&
+             batch->engine_class == INTEL_ENGINE_CLASS_COMPUTE) {
+            genX(batch_emit_pipe_control)(batch, devinfo, GPGPU,
+                                          ANV_PIPE_STATE_CACHE_INVALIDATE_BIT,
+                                          "Wa_14025112257");
+         }
+#endif
       }
    }
 }

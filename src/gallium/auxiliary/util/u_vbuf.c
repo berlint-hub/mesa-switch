@@ -88,6 +88,7 @@
 #include "util/u_vbuf.h"
 
 #include "util/u_dump.h"
+#include "util/u_dynarray.h"
 #include "util/format/u_format.h"
 #include "util/u_helpers.h"
 #include "util/u_inlines.h"
@@ -684,12 +685,31 @@ u_vbuf_translate_find_free_vb_slots(struct u_vbuf *mgr,
 }
 
 static bool
+u_vbuf_add_releasebuf(struct pipe_context *pipe,
+                      struct util_dynarray *releasebufs,
+                      struct pipe_resource *releasebuf)
+{
+   if (!releasebuf)
+      return true;
+
+   struct pipe_resource **slot =
+      util_dynarray_grow(releasebufs, struct pipe_resource *, 1);
+   if (!slot) {
+      pipe_resource_release(pipe, releasebuf);
+      return false;
+   }
+
+   *slot = releasebuf;
+   return true;
+}
+
+static bool
 u_vbuf_translate_begin(struct u_vbuf *mgr,
                        const struct pipe_draw_info *info,
                        const struct pipe_draw_start_count_bias *draw,
                        int start_vertex, unsigned num_vertices,
                        int min_index, bool unroll_indices,
-                       uint32_t misaligned, struct pipe_resource **releasebuf)
+                       uint32_t misaligned, struct util_dynarray *releasebufs)
 {
    unsigned mask[VB_NUM] = {0};
    struct translate_key key[VB_NUM];
@@ -803,13 +823,15 @@ u_vbuf_translate_begin(struct u_vbuf *mgr,
    for (type = 0; type < VB_NUM; type++) {
       if (key[type].nr_elements) {
          enum pipe_error err;
+         struct pipe_resource *releasebuf = NULL;
          if (!mgr->caps.attrib_element_unaligned)
             key[type].output_stride = align(key[type].output_stride, min_alignment[type]);
          err = u_vbuf_translate_buffers(mgr, &key[type], info, draw,
                                         mask[type], mgr->fallback_vbs[type],
                                         start[type], num[type], min_index,
-                                        unroll_indices && type == VB_VERTEX, releasebuf);
-         if (err != PIPE_OK)
+                                        unroll_indices && type == VB_VERTEX, &releasebuf);
+         if (!u_vbuf_add_releasebuf(mgr->pipe, releasebufs, releasebuf) ||
+             err != PIPE_OK)
             return false;
       }
    }
@@ -855,8 +877,10 @@ static void u_vbuf_translate_end(struct u_vbuf *mgr)
    unsigned i;
 
    /* Restore vertex elements. */
-   mgr->pipe->bind_vertex_elements_state(mgr->pipe, mgr->ve->driver_cso);
-   mgr->using_translate = false;
+   if (mgr->using_translate) {
+      mgr->pipe->bind_vertex_elements_state(mgr->pipe, mgr->ve->driver_cso);
+      mgr->using_translate = false;
+   }
 
    /* Release the now-unused VBOs. */
    for (i = 0; i < VB_NUM; i++) {
@@ -1142,14 +1166,13 @@ static enum pipe_error
 u_vbuf_upload_buffers(struct u_vbuf *mgr,
                       int start_vertex, unsigned num_vertices,
                       int start_instance, unsigned num_instances,
-                      unsigned *release_count, struct pipe_resource **releasebufs)
+                      struct util_dynarray *releasebufs)
 {
    unsigned i;
    struct u_vbuf_elements *ve = mgr->ve;
    unsigned nr_velems = ve->count;
    const struct pipe_vertex_element *velems =
          mgr->using_translate ? mgr->fallback_velems.velems : ve->ve;
-   unsigned rcount = 0;
 
    /* Faster path when no vertex attribs are interleaved. */
    if ((ve->interleaved_vb_mask & mgr->user_vb_mask) == 0) {
@@ -1166,20 +1189,19 @@ u_vbuf_upload_buffers(struct u_vbuf *mgr,
 
          struct pipe_vertex_buffer *real_vb = &mgr->real_vertex_buffer[index];
          const uint8_t *ptr = mgr->vertex_buffer[index].buffer.user;
+         struct pipe_resource *releasebuf = NULL;
 
+         real_vb->buffer.resource = NULL;
          u_upload_data(mgr->pipe->stream_uploader,
                        mgr->has_signed_vb_offset ? 0 : offset,
                        size, 4, ptr + offset, &real_vb->buffer_offset,
-                       &real_vb->buffer.resource, &releasebufs[rcount]);
-         if (!real_vb->buffer.resource)
+                       &real_vb->buffer.resource, &releasebuf);
+         if (!u_vbuf_add_releasebuf(mgr->pipe, releasebufs, releasebuf) ||
+             !real_vb->buffer.resource)
             return PIPE_ERROR_OUT_OF_MEMORY;
-
-         if (releasebufs[rcount])
-            rcount++;
 
          real_vb->buffer_offset -= offset;
       }
-      *release_count = rcount;
       return PIPE_OK;
    }
 
@@ -1221,6 +1243,7 @@ u_vbuf_upload_buffers(struct u_vbuf *mgr,
       unsigned start, end;
       struct pipe_vertex_buffer *real_vb;
       const uint8_t *ptr;
+      struct pipe_resource *releasebuf = NULL;
 
       i = u_bit_scan(&buffer_mask);
 
@@ -1231,20 +1254,18 @@ u_vbuf_upload_buffers(struct u_vbuf *mgr,
       real_vb = &mgr->real_vertex_buffer[i];
       ptr = mgr->vertex_buffer[i].buffer.user;
 
+      real_vb->buffer.resource = NULL;
       u_upload_data(mgr->pipe->stream_uploader,
                     mgr->has_signed_vb_offset ? 0 : start,
                     end - start, 4,
-                    ptr + start, &real_vb->buffer_offset, &real_vb->buffer.resource, &releasebufs[rcount]);
-      if (!real_vb->buffer.resource)
+                    ptr + start, &real_vb->buffer_offset,
+                    &real_vb->buffer.resource, &releasebuf);
+      if (!u_vbuf_add_releasebuf(mgr->pipe, releasebufs, releasebuf) ||
+          !real_vb->buffer.resource)
          return PIPE_ERROR_OUT_OF_MEMORY;
-
-      if (releasebufs[rcount])
-         rcount++;
 
       real_vb->buffer_offset -= start;
    }
-
-   *release_count = rcount;
 
    return PIPE_OK;
 }
@@ -1446,9 +1467,6 @@ void u_vbuf_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *inf
    const uint32_t used_vb_mask = mgr->ve->used_vb_mask;
    uint32_t user_vb_mask = mgr->user_vb_mask & used_vb_mask;
    unsigned fixed_restart_index = info->index_size ? util_prim_restart_index_from_size(info->index_size) : 0;
-   struct pipe_resource *releasebuf = NULL;
-   struct pipe_resource *releasebufs[PIPE_MAX_ATTRIBS];
-   unsigned release_count = 0;
 
    uint32_t misaligned = 0;
    if (!mgr->caps.attrib_element_unaligned) {
@@ -1479,6 +1497,11 @@ void u_vbuf_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *inf
       return;
    }
 
+   struct pipe_resource *releasebufs_stack[PIPE_MAX_ATTRIBS];
+   struct util_dynarray releasebufs;
+   util_dynarray_init_from_stack(&releasebufs, releasebufs_stack,
+                                 sizeof(releasebufs_stack));
+
    for (unsigned d = 0; d < num_draws; d++) {
       struct pipe_draw_info new_info = *info;
       struct pipe_draw_start_count_bias new_draw = draws[d];
@@ -1500,13 +1523,13 @@ void u_vbuf_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *inf
          }
 
          if (!draw_count)
-            return;
+            goto out;
 
          unsigned data_size = (draw_count - 1) * indirect->stride +
                               (new_info.index_size ? 20 : 16);
          unsigned *data = malloc(data_size);
          if (!data)
-            return; /* report an error? */
+            goto out; /* report an error? */
 
          /* Read the used buffer range only once, because the read can be
           * uncached.
@@ -1526,7 +1549,7 @@ void u_vbuf_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *inf
                                               indirect->stride, draw_count);
                free(data);
                /* We're done (as num_draws is 1), so return early. */
-               return;
+               goto out;
             }
 
             /* See if index_bias is the same for all draws. */
@@ -1543,7 +1566,7 @@ void u_vbuf_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *inf
                                               indirect->stride, draw_count);
                free(data);
                /* We're done (as num_draws is 1), so return early. */
-               return;
+               goto out;
             }
 
             /* If we don't need to use the translate path and index_bias is
@@ -1606,7 +1629,7 @@ void u_vbuf_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *inf
             new_info.instance_count = end_instance - new_info.start_instance;
 
             if (new_info.start_instance == ~0u || !new_info.instance_count)
-               return;
+               goto out;
          } else {
             /* Non-indexed multidraw.
              *
@@ -1643,11 +1666,17 @@ void u_vbuf_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *inf
             new_info.instance_count = end_instance - new_info.start_instance;
 
             if (new_draw.start == ~0u || !new_draw.count || !new_info.instance_count)
-               return;
+               goto out;
          }
       } else {
-         if ((!indirect && !new_draw.count) || !new_info.instance_count)
-            return;
+         if (!new_info.instance_count)
+            goto out;
+
+         if (!indirect && !new_draw.count) {
+            if (info->increment_draw_id)
+               drawid_offset++;
+            continue;
+         }
       }
 
       if (new_info.index_size) {
@@ -1698,7 +1727,7 @@ void u_vbuf_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *inf
           mgr->ve->incompatible_elem_mask) {
          if (!u_vbuf_translate_begin(mgr, &new_info, &new_draw,
                                      start_vertex, num_vertices,
-                                     min_index, unroll_indices, misaligned, &releasebuf)) {
+                                     min_index, unroll_indices, misaligned, &releasebufs)) {
             debug_warn_once("u_vbuf_translate_begin() failed");
             goto out;
          }
@@ -1722,7 +1751,7 @@ void u_vbuf_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *inf
          if (u_vbuf_upload_buffers(mgr, start_vertex, num_vertices,
                                    new_info.start_instance,
                                    new_info.instance_count,
-                                   &release_count, releasebufs) != PIPE_OK) {
+                                   &releasebufs) != PIPE_OK) {
             debug_warn_once("u_vbuf_upload_buffers() failed");
             goto out;
          }
@@ -1768,14 +1797,20 @@ void u_vbuf_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *inf
          drawid_offset++;
    }
 
-   if (mgr->using_translate) {
+out:
+   if (mgr->using_translate || mgr->fallback_vbs_mask) {
       u_vbuf_translate_end(mgr);
    }
 
-out:
-   pipe_resource_release(pipe, releasebuf);
-   for (unsigned i = 0; i < release_count; i++)
-      pipe_resource_release(pipe, releasebufs[i]);
+   uint32_t user_vb_cleanup_mask = mgr->user_vb_mask;
+   while (user_vb_cleanup_mask) {
+      unsigned i = u_bit_scan(&user_vb_cleanup_mask);
+      memset(&mgr->real_vertex_buffer[i], 0, sizeof(mgr->real_vertex_buffer[i]));
+   }
+
+   util_dynarray_foreach(&releasebufs, struct pipe_resource *, res)
+      pipe_resource_release(pipe, *res);
+   util_dynarray_fini(&releasebufs);
 }
 
 void u_vbuf_draw_vbo_primconvert(struct u_vbuf *mgr,

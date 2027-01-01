@@ -447,6 +447,14 @@ copy_image(struct anv_cmd_buffer *cmd_buffer,
    VkExtent3D extent =
       vk_image_sanitize_extent(&src_image->vk, region->extent);
 
+   struct anv_device *device = cmd_buffer->device;
+   if (device->physical->drirc.debug.scale_uncompressed_to_bc_copy_offset &&
+       !vk_format_is_block_compressed(src_image->vk.format) &&
+       vk_format_is_block_compressed(dst_image->vk.format)) {
+      dstOffset.x *= vk_format_get_blockwidth(dst_image->vk.format);
+      dstOffset.y *= vk_format_get_blockheight(dst_image->vk.format);
+   }
+
    const uint32_t dst_level = region->dstSubresource.mipLevel;
    unsigned dst_base_layer, layer_count;
    if (dst_image->vk.image_type == VK_IMAGE_TYPE_3D) {
@@ -1382,6 +1390,9 @@ void anv_CmdUpdateMemoryKHR(
 {
    ANV_FROM_HANDLE(anv_cmd_buffer, cmd_buffer, commandBuffer);
 
+   if (pDstRange->size == 0)
+      return;
+
    anv_cmd_buffer_update_addr(cmd_buffer,
                               anv_address_from_range_flags(*pDstRange, dstFlags),
                               pDstRange->size, pData);
@@ -1457,6 +1468,9 @@ void anv_CmdFillMemoryKHR(
     uint32_t                                    data)
 {
    ANV_FROM_HANDLE(anv_cmd_buffer, cmd_buffer, commandBuffer);
+
+   if (pDstRange->size == 0)
+      return;
 
    anv_cmd_buffer_fill_area(cmd_buffer,
                             anv_address_from_range_flags(*pDstRange, dstFlags),
