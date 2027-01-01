@@ -62,6 +62,9 @@ struct nouveau_screen {
 
    struct nouveau_mman *mm_VRAM;
    struct nouveau_mman *mm_GART;
+#ifdef __SWITCH__
+   struct nouveau_mman *mm_upload; /* what textures are uploaded through */
+#endif
 
    int64_t cpu_gpu_time_delta;
 
