@@ -108,6 +108,7 @@ struct nouveau_pushbuf_priv {
    bool batch_enabled;
    bool batch_fence_enabled;
    bool fast_refs_enabled;
+   bool kick_full_command_bo;
    bool incremental_refs_enabled;
    bool log_enabled;
    bool stats_enabled;
@@ -1195,6 +1196,9 @@ pushbuf_native_kick_impl(struct nouveau_pushbuf *push)
       nvpb->last_native_fence_valid &&
       completion_mode == NOUVEAU_HORIZON_COMPLETION_CPU;
    nvpb->cpu_completion_requested = false;
+   if (nvpb->last_native_fence_cpu_visible)
+      nouveau_switch_completion_source_note_cpu_fence(
+         nvpb->completion_source, &completion_fence);
    if (nvpb->diagnostics_enabled) {
       if (nvpb->last_native_fence_cpu_visible) {
          nvpb->stats.cpu_completions++;
@@ -1292,6 +1296,7 @@ pushbuf_native_kick_impl(struct nouveau_pushbuf *push)
    commit_pending_refs(push, batch_fence_ptr,
                        nvpb->last_native_fence_cpu_visible);
    pushbuf_invalidate_residency(push);
+   nouveau_switch_device_reclaim_bos(push->client->device, false);
 
    return tail_ret;
 }
@@ -1788,6 +1793,8 @@ nouveau_pushbuf_new(struct nouveau_client *client, struct nouveau_object *chan,
       env_bool("NOUVEAU_SWITCH_FAST_REFS", true);
    nvpb->incremental_refs_enabled =
       env_bool("NOUVEAU_SWITCH_INCREMENTAL_REFS", true);
+   nvpb->kick_full_command_bo =
+      env_bool("NOUVEAU_SWITCH_KICK_FULL_BO", true);
    nvpb->log_enabled = env_bool("NOUVEAU_SWITCH_LOG", false);
    nvpb->stats_enabled = env_bool("NOUVEAU_SWITCH_STATS", false);
    nvpb->perf_enabled = false;
@@ -2093,6 +2100,13 @@ nouveau_pushbuf_space(struct nouveau_pushbuf *push, uint32_t dwords,
        krec->nr_push + pushes >= NOUVEAU_GEM_MAX_PUSH) {
       if (nvpb->bo && krec->nr_buffer) {
          ret = pushbuf_flush_logical(push);
+         /* A full command BO goes to the GPU at once. Kept for the batch, the
+          * GPU has nothing to do meanwhile, and a frame with more commands
+          * than all the BOs hold comes round to one of its own and has to
+          * wait for everything it has drawn so far.
+          */
+         if (!ret && bo && nvpb->kick_full_command_bo)
+            ret = pushbuf_native_kick(push);
          if (ret) {
             nouveau_bo_ref(NULL, &bo);
             return ret;

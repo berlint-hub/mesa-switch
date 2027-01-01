@@ -88,6 +88,7 @@ struct nouveau_switch_bo {
    bool registered;
    bool quarantined;
    struct nouveau_switch_bo *next_named;
+   struct nouveau_switch_bo *next_retired;
 };
 
 struct nouveau_switch_device {
@@ -98,6 +99,15 @@ struct nouveau_switch_device {
    struct nouveau_switch_bo *named_bos;
    struct nouveau_switch_bo_pool *bo_pools;
    struct nouveau_switch_bo_pool_stats pool_stats;
+   /* BOs nobody has a reference to any more and the GPU still uses, in the
+    * order they were given up.
+    */
+   simple_mtx_t retired_lock;
+   struct nouveau_switch_bo *retired_head;
+   struct nouveau_switch_bo *retired_tail;
+   uint64_t retired_bytes;
+   uint32_t retired_count;
+   bool defer_bo_destroy;
    uint32_t next_client_id;
    bool diagnostics_enabled;
    bool perf_enabled;
@@ -158,6 +168,8 @@ void nouveau_switch_completion_source_unref(
    struct nouveau_switch_completion_source *source);
 void nouveau_switch_completion_source_retire(
    struct nouveau_switch_completion_source *source, bool complete);
+void nouveau_switch_completion_source_note_cpu_fence(
+   struct nouveau_switch_completion_source *source, const NvFence *fence);
 int nouveau_switch_completion_source_upgrade_cpu_fence(
    struct nouveau_switch_completion_source *source,
    const NvFence *physical_fence, NvFence *fence_out,
@@ -166,8 +178,12 @@ void nouveau_switch_bo_record_submission(
    struct nouveau_bo *bo, const NvFence *fence, uint32_t access,
    struct nouveau_switch_completion_source *source, bool cpu_visible);
 void nouveau_switch_bo_clear_submission(struct nouveau_bo *bo);
+void nouveau_switch_device_reclaim_bos(struct nouveau_device *device,
+                                       bool wait);
 int nouveau_switch_bo_sync_to_gpu(struct nouveau_bo *bo);
 void nouveau_switch_bo_mark_cpu_dirty(struct nouveau_bo *bo);
+bool nouveau_switch_bo_busy(struct nouveau_bo *bo,
+                            struct nouveau_client *client);
 
 int nouveau_switch_bo_name_ref_explicit(
    struct nouveau_device *device, uint32_t name, uint64_t expected_size_B,

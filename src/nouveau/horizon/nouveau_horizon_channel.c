@@ -279,6 +279,21 @@ nouveau_horizon_device_scan_channel_errors(
    return status;
 }
 
+static void
+nouveau_horizon_channel_note_completed_locked(
+   struct nouveau_horizon_channel *channel,
+   const struct nouveau_horizon_fence *fence)
+{
+   if (!nouveau_horizon_fence_is_valid(fence) ||
+       fence->id != channel->syncpoint_id)
+      return;
+   if (!channel->completed_value_valid ||
+       (int32_t)(fence->value - channel->completed_value) > 0) {
+      channel->completed_value = fence->value;
+      channel->completed_value_valid = true;
+   }
+}
+
 static enum nouveau_horizon_status
 nouveau_horizon_fence_wait_locked(
    struct nouveau_horizon_channel *channel,
@@ -289,6 +304,15 @@ nouveau_horizon_fence_wait_locked(
    if (nouveau_horizon_device_is_lost(channel->device))
       return nouveau_horizon_channel_latch_error(
          channel, NOUVEAU_HORIZON_ERROR_DEVICE_LOST, 0);
+
+   /* A wait is a system call or two even for work long done. A syncpoint only
+    * counts up, so what an earlier wait proved needs no other.
+    */
+   if (nouveau_horizon_fence_is_valid(fence) &&
+       fence->id == channel->syncpoint_id &&
+       channel->completed_value_valid &&
+       (int32_t)(channel->completed_value - fence->value) >= 0)
+      return NOUVEAU_HORIZON_SUCCESS;
 
    uint32_t report_value = 0;
    bool has_report = false;
@@ -310,8 +334,12 @@ nouveau_horizon_fence_wait_locked(
    }
 
    if (!has_report) {
-      return nouveau_horizon_fence_wait_internal(
-         channel->device, fence, timeout_ns, channel);
+      const enum nouveau_horizon_status native_status =
+         nouveau_horizon_fence_wait_internal(
+            channel->device, fence, timeout_ns, channel);
+      if (native_status == NOUVEAU_HORIZON_SUCCESS)
+         nouveau_horizon_channel_note_completed_locked(channel, fence);
+      return native_status;
    }
 
    const bool timing = channel->device->enable_timing;
@@ -617,6 +645,8 @@ nouveau_horizon_channel_poll_native_prefix_locked(
               elapsed_ns);
    }
    if (R_SUCCEEDED(rc)) {
+      nouveau_horizon_channel_note_completed_locked(
+         channel, &channel->inflight_submissions[wait_index].fence);
       nouveau_horizon_channel_retire_inflight_locked(channel, retire_count);
       if (timing) {
          channel->stats.inflight_proactive_retired_submissions +=
@@ -889,16 +919,16 @@ nouveau_horizon_channel_reserve_wait_slice_locked(
    struct nouveau_horizon_channel *channel, bool total_order,
    uint32_t *slice_out)
 {
-   const uint32_t attempts = total_order ?
-      1 : NOUVEAU_HORIZON_CLIENT_WAIT_SLICE_COUNT;
-   for (uint32_t attempt = 0; attempt < attempts; attempt++) {
-      const uint32_t slice = total_order ?
-         NOUVEAU_HORIZON_ORDER_WAIT_SLICE : channel->next_wait_slice;
-      if (!total_order) {
-         channel->next_wait_slice =
-            (channel->next_wait_slice + 1) %
-            NOUVEAU_HORIZON_CLIENT_WAIT_SLICE_COUNT;
-      }
+   const uint32_t first = total_order ?
+      NOUVEAU_HORIZON_CLIENT_WAIT_SLICE_COUNT : 0;
+   const uint32_t count = total_order ?
+      NOUVEAU_HORIZON_ORDER_WAIT_SLICE_COUNT :
+      NOUVEAU_HORIZON_CLIENT_WAIT_SLICE_COUNT;
+   uint32_t *next = total_order ?
+      &channel->next_order_slice : &channel->next_wait_slice;
+   for (uint32_t attempt = 0; attempt < count; attempt++) {
+      const uint32_t slice = first + *next;
+      *next = (*next + 1) % count;
 
       if (channel->pending_wait_slices & (UINT64_C(1) << slice))
          continue;
