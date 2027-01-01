@@ -86,7 +86,7 @@ genX(cmd_buffer_emit_generate_draws)(struct anv_cmd_buffer *cmd_buffer,
 
    const uint32_t wa_insts_size =
       ((wa_16011107343 ? GENX(3DSTATE_HS_length) : 0) +
-       (wa_22018402687 ? GENX(3DSTATE_HS_length) : 0)) * 4;
+       (wa_22018402687 ? GENX(3DSTATE_DS_length) : 0)) * 4;
    UNUSED const bool protected = cmd_buffer->vk.pool->flags &
                                  VK_COMMAND_POOL_CREATE_PROTECTED_BIT;
 
@@ -131,10 +131,12 @@ genX(cmd_buffer_emit_generate_draws)(struct anv_cmd_buffer *cmd_buffer,
                                 (vs_prog_data->uses_drawid ? ANV_GENERATED_FLAG_DRAWID : 0) |
                                 (!anv_address_is_null(count_addr) ?
                                  ANV_GENERATED_FLAG_COUNT : 0) |
-                                (ring_count != 0 ? ANV_GENERATED_FLAG_RING_MODE : 0),
+                                (ring_count != 0 ? ANV_GENERATED_FLAG_RING_MODE : 0) |
+                                (wa_22018402687 ? ANV_GENERATED_FLAG_WA_22018402687 : 0) |
+                                (wa_16011107343 ? ANV_GENERATED_FLAG_WA_16011107343 : 0),
       .mocs                   = anv_mocs(device, indirect_data_addr.bo,
                                          ISL_SURF_USAGE_VERTEX_BUFFER_BIT),
-      .cmd_primitive_size     = wa_insts_size + generated_cmd_stride,
+      .cmd_primitive_size     = generated_cmd_stride,
       .draw_base              = item_base,
       .max_draw_count         = max_count,
       .ring_count             = ring_count,
@@ -156,23 +158,6 @@ genX(cmd_buffer_emit_indirect_generated_draws_init)(struct anv_cmd_buffer *cmd_b
 
    trace_intel_begin_generate_draws(&cmd_buffer->trace);
 
-   anv_batch_emit(&cmd_buffer->batch, GENX(MI_BATCH_BUFFER_START), bbs) {
-      bbs.AddressSpaceIndicator = ASI_PPGTT;
-      bbs.BatchBufferStartAddress =
-         anv_batch_current_address(&cmd_buffer->generation.batch);
-   }
-
-   cmd_buffer->generation.return_addr = anv_batch_current_address(&cmd_buffer->batch);
-
-#if GFX_VER >= 12
-   anv_batch_emit(&cmd_buffer->batch, GENX(MI_ARB_CHECK), arb) {
-      arb.PreParserDisableMask = true;
-      arb.PreParserDisable = false;
-   }
-#endif
-
-   trace_intel_end_generate_draws(&cmd_buffer->trace);
-
    struct anv_shader_internal *gen_kernel;
    VkResult ret =
       anv_device_get_internal_shader(
@@ -190,11 +175,34 @@ genX(cmd_buffer_emit_indirect_generated_draws_init)(struct anv_cmd_buffer *cmd_b
       .device               = device,
       .cmd_buffer           = cmd_buffer,
       .dynamic_state_stream = &cmd_buffer->dynamic_state_stream,
-      .batch                = &cmd_buffer->generation.batch,
+      /* Do the initial setup in the main batch, so potential BT pool reallocations
+       * happen there.
+       */
+      .batch                = &cmd_buffer->batch,
       .kernel               = gen_kernel,
    };
 
    genX(emit_simple_shader_init)(state);
+
+   anv_batch_emit(&cmd_buffer->batch, GENX(MI_BATCH_BUFFER_START), bbs) {
+      bbs.AddressSpaceIndicator = ASI_PPGTT;
+      bbs.BatchBufferStartAddress =
+         anv_batch_current_address(&cmd_buffer->generation.batch);
+   }
+
+   cmd_buffer->generation.return_addr = anv_batch_current_address(&cmd_buffer->batch);
+
+#if GFX_VER >= 12
+   anv_batch_emit(&cmd_buffer->batch, GENX(MI_ARB_CHECK), arb) {
+      arb.PreParserDisableMask = true;
+      arb.PreParserDisable = false;
+   }
+#endif
+
+   trace_intel_end_generate_draws(&cmd_buffer->trace);
+
+   /* Now update the generation batch location to the generation batch, */
+   state->batch = &cmd_buffer->generation.batch;
 }
 
 static struct anv_address
@@ -215,36 +223,52 @@ genX(cmd_buffer_get_draw_id_addr)(struct anv_cmd_buffer *cmd_buffer,
 #endif
 }
 
-static uint32_t
-genX(cmd_buffer_get_generated_draw_stride)(struct anv_cmd_buffer *cmd_buffer)
+static inline uint32_t
+cmd_buffer_get_generated_draw_stride(struct anv_cmd_buffer *cmd_buffer,
+                                     bool assume_worse_case)
 {
+   uint32_t dw_len = 0;
+
+   if (intel_needs_workaround(cmd_buffer->device->info, 16011107343) &&
+       (anv_cmd_buffer_has_gfx_stage(cmd_buffer, MESA_SHADER_TESS_CTRL) ||
+        assume_worse_case))
+      dw_len += GENX(3DSTATE_HS_length);
+
+   if (intel_needs_workaround(cmd_buffer->device->info, 22018402687) &&
+       (anv_cmd_buffer_has_gfx_stage(cmd_buffer, MESA_SHADER_TESS_EVAL) ||
+        assume_worse_case))
+      dw_len += GENX(3DSTATE_DS_length);
+
    /* With the extended parameters in 3DPRIMITIVE on Gfx11+ we can emit
     * everything. Prior to this, we need to emit a couple of
     * VERTEX_BUFFER_STATE.
     */
 #if GFX_VER >= 11
-   return 4 * GENX(3DPRIMITIVE_EXTENDED_length);
+   dw_len += GENX(3DPRIMITIVE_EXTENDED_length);
 #else
    const struct anv_cmd_graphics_state *gfx = &cmd_buffer->state.gfx;
    const struct brw_vs_prog_data *vs_prog_data = get_gfx_vs_prog_data(gfx);
 
-   uint32_t len = 0;
-
    if (vs_prog_data->uses_firstvertex ||
        vs_prog_data->uses_baseinstance ||
-       vs_prog_data->uses_drawid) {
-      len += 4; /* 3DSTATE_VERTEX_BUFFERS */
+       vs_prog_data->uses_drawid ||
+       assume_worse_case) {
+      dw_len += 1; /* 3DSTATE_VERTEX_BUFFERS */
 
       if (vs_prog_data->uses_firstvertex ||
-          vs_prog_data->uses_baseinstance)
-         len += 4 * GENX(VERTEX_BUFFER_STATE_length);
+          vs_prog_data->uses_baseinstance ||
+          assume_worse_case)
+         dw_len += 1 * GENX(VERTEX_BUFFER_STATE_length);
 
-      if (vs_prog_data->uses_drawid)
-         len += 4 * GENX(VERTEX_BUFFER_STATE_length);
+      if (vs_prog_data->uses_drawid ||
+          assume_worse_case)
+         dw_len += 1 * GENX(VERTEX_BUFFER_STATE_length);
    }
 
-   return len + 4 * GENX(3DPRIMITIVE_length);
+   dw_len += GENX(3DPRIMITIVE_length);
 #endif
+
+   return 4 * dw_len;
 }
 
 static void
@@ -303,12 +327,12 @@ genX(cmd_buffer_emit_indirect_generated_draws_inplace)(struct anv_cmd_buffer *cm
        */
       genX(cmd_buffer_set_binding_for_gfx8_vb_flush)(cmd_buffer, ANV_SVGS_VB_INDEX,
                                                      indirect_data_addr,
-                                                     indirect_data_stride * max_draw_count);
+                                                     (uint64_t) indirect_data_stride * max_draw_count);
    }
 
    if (vs_prog_data->uses_drawid) {
       /* Mark the whole draw id buffer as used. */
-      genX(cmd_buffer_set_binding_for_gfx8_vb_flush)(cmd_buffer, ANV_SVGS_VB_INDEX,
+      genX(cmd_buffer_set_binding_for_gfx8_vb_flush)(cmd_buffer, ANV_DRAWID_VB_INDEX,
                                                      draw_id_addr,
                                                      sizeof(uint32_t) * max_draw_count);
    }
@@ -329,7 +353,7 @@ genX(cmd_buffer_emit_indirect_generated_draws_inplace)(struct anv_cmd_buffer *cm
       genX(cmd_emit_conditional_render_predicate)(cmd_buffer);
 
    const uint32_t draw_cmd_stride =
-      genX(cmd_buffer_get_generated_draw_stride)(cmd_buffer);
+      cmd_buffer_get_generated_draw_stride(cmd_buffer, false);
 
    struct anv_gen_indirect_params *last_params = NULL;
    uint32_t item_base = 0;
@@ -396,15 +420,17 @@ genX(cmd_buffer_emit_indirect_generated_draws_inring)(struct anv_cmd_buffer *cmd
 
    genX(flush_pipeline_select_3d)(cmd_buffer);
 
+   const uint32_t max_draw_cmd_stride =
+      cmd_buffer_get_generated_draw_stride(cmd_buffer, true /* assume_worse_case */);
    const uint32_t draw_cmd_stride =
-      genX(cmd_buffer_get_generated_draw_stride)(cmd_buffer);
+      cmd_buffer_get_generated_draw_stride(cmd_buffer, false /* assume_worse_case */);
 
    if (cmd_buffer->generation.ring_bo == NULL) {
       const uint32_t bo_size = align(
 #if GFX_VER >= 12
          GENX(MI_ARB_CHECK_length) * 4 +
 #endif
-         draw_cmd_stride * MAX_RING_BO_ITEMS +
+         max_draw_cmd_stride * MAX_RING_BO_ITEMS +
 #if GFX_VER == 9
          4 * MAX_RING_BO_ITEMS +
 #endif
@@ -470,9 +496,9 @@ genX(cmd_buffer_emit_indirect_generated_draws_inring)(struct anv_cmd_buffer *cmd
    genX(cmd_buffer_set_binding_for_gfx8_vb_flush)(
       cmd_buffer, 0,
       (struct anv_address) {
-         .bo = cmd_buffer->generation.ring_bo,
+         .offset = anv_physical_device_get_dynamic_state_pool_va(device->physical)->addr,
       },
-      cmd_buffer->generation.ring_bo->size);
+      anv_physical_device_get_dynamic_state_pool_va(device->physical)->size);
 
    const struct anv_cmd_graphics_state *gfx = &cmd_buffer->state.gfx;
    const struct brw_vs_prog_data *vs_prog_data = get_gfx_vs_prog_data(gfx);
@@ -484,12 +510,12 @@ genX(cmd_buffer_emit_indirect_generated_draws_inring)(struct anv_cmd_buffer *cmd
        */
       genX(cmd_buffer_set_binding_for_gfx8_vb_flush)(cmd_buffer, ANV_SVGS_VB_INDEX,
                                                      indirect_data_addr,
-                                                     indirect_data_stride * max_draw_count);
+                                                     (uint64_t) indirect_data_stride * max_draw_count);
    }
 
    if (vs_prog_data->uses_drawid) {
       /* Mark the whole draw id buffer as used. */
-      genX(cmd_buffer_set_binding_for_gfx8_vb_flush)(cmd_buffer, ANV_SVGS_VB_INDEX,
+      genX(cmd_buffer_set_binding_for_gfx8_vb_flush)(cmd_buffer, ANV_DRAWID_VB_INDEX,
                                                      draw_id_addr,
                                                      sizeof(uint32_t) * max_draw_count);
    }
@@ -552,6 +578,7 @@ genX(cmd_buffer_emit_indirect_generated_draws_inring)(struct anv_cmd_buffer *cmd
                              VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
 #if GFX_VER == 9
                              ANV_PIPE_VF_CACHE_INVALIDATE_BIT |
+                             ANV_PIPE_RENDER_TARGET_CACHE_FLUSH_BIT |
 #endif
                              ANV_PIPE_DATA_CACHE_FLUSH_BIT |
                              ANV_PIPE_CS_STALL_BIT,
@@ -604,6 +631,9 @@ genX(cmd_buffer_emit_indirect_generated_draws_inring)(struct anv_cmd_buffer *cmd
                                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                                 VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
                                 ANV_PIPE_STALL_AT_SCOREBOARD_BIT |
+#if GFX_VER == 9
+                                ANV_PIPE_RENDER_TARGET_CACHE_FLUSH_BIT |
+#endif
                                 ANV_PIPE_CS_STALL_BIT,
                                 "after generated draws batch");
       genX(cmd_buffer_apply_pipe_flushes)(cmd_buffer);
@@ -661,6 +691,10 @@ genX(cmd_buffer_emit_indirect_generated_draws_inring)(struct anv_cmd_buffer *cmd
       params->gen_addr = anv_address_physical(inc_addr);
       params->end_addr = anv_address_physical(end_addr);
    }
+
+#if GFX_VER == 9
+   update_dirty_vbs_for_gfx8_vb_flush(cmd_buffer, indexed ? RANDOM : SEQUENTIAL);
+#endif
 }
 
 static void

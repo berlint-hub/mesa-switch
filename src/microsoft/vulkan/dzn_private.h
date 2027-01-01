@@ -227,6 +227,27 @@ struct dzn_physical_device {
    bool support_a4b4g4r4;
 };
 
+static inline bool
+dzn_physical_device_supports_relaxed_format_casting(const struct dzn_physical_device *pdev)
+{
+   return pdev->options12.RelaxedFormatCastingSupported && pdev->dev10 != NULL;
+}
+
+static inline bool
+dzn_dxgi_format_supports_msaa(const struct dzn_physical_device *pdev,
+                              DXGI_FORMAT format,
+                              uint32_t sample_count)
+{
+   D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS ms_info = {
+      .Format = format,
+      .SampleCount = sample_count,
+   };
+   return SUCCEEDED(ID3D12Device1_CheckFeatureSupport(pdev->dev,
+                                                      D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS,
+                                                      &ms_info, sizeof(ms_info))) &&
+          ms_info.NumQualityLevels > 0;
+}
+
 D3D12_FEATURE_DATA_FORMAT_SUPPORT
 dzn_physical_device_get_format_support(struct dzn_physical_device *pdev,
                                        VkFormat format,
@@ -418,7 +439,6 @@ struct dzn_descriptor_state {
       const struct dzn_descriptor_set *set;
       uint32_t dynamic_offsets[MAX_DYNAMIC_BUFFERS];
    } sets[MAX_SETS];
-   struct dzn_descriptor_heap *heaps[NUM_POOL_TYPES];
 };
 
 struct dzn_sampler;
@@ -551,6 +571,7 @@ enum dzn_event_state {
 struct dzn_cmd_buffer_push_constant_state {
    uint32_t offset;
    uint32_t end;
+   uint32_t valid_end;
    uint32_t values[MAX_PUSH_CONSTANT_DWORDS];
 };
 
@@ -829,6 +850,7 @@ struct dzn_pipeline_layout {
       uint32_t sets_param_count;
       uint32_t sysval_cbv_param_idx;
       uint32_t push_constant_cbv_param_idx;
+      uint32_t push_constant_size;
       uint32_t dynamic_buffer_bindless_param_idx;
       D3D12_DESCRIPTOR_HEAP_TYPE type[MAX_SHADER_VISIBILITIES];
       ID3D12RootSignature *sig;
@@ -908,6 +930,7 @@ struct dzn_pipeline {
       uint32_t sets_param_count;
       uint32_t sysval_cbv_param_idx;
       uint32_t push_constant_cbv_param_idx;
+      uint32_t push_constant_size;
       uint32_t dynamic_buffer_bindless_param_idx;
       D3D12_DESCRIPTOR_HEAP_TYPE type[MAX_SHADER_VISIBILITIES];
       ID3D12RootSignature *sig;

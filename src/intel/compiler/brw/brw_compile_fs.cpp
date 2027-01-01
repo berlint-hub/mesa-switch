@@ -376,7 +376,12 @@ calculate_urb_setup(const struct intel_device_info *devinfo,
    uint32_t per_primitive_stride = 0, first_read_offset = UINT32_MAX;
 
    if (mue_map != NULL) {
-      memcpy(&vue_map, &mue_map->vue_map, sizeof(vue_map));
+      brw_compute_vue_map(devinfo, &vue_map,
+                          mue_map->vue_map.slots_valid |
+                          (inputs_read & BRW_FS_ONLY_VARYING_INPUT_MASK),
+                          key->base.vue_layout,
+                          mue_map->vue_map.num_pos_slots);
+
       memcpy(per_primitive_offsets,
              mue_map->per_primitive_offsets,
              sizeof(mue_map->per_primitive_offsets));
@@ -396,7 +401,11 @@ calculate_urb_setup(const struct intel_device_info *devinfo,
       }
    } else {
       if (prev_stage_vue_map) {
-         memcpy(&vue_map, prev_stage_vue_map, sizeof(vue_map));
+         brw_compute_vue_map(devinfo, &vue_map,
+                             prev_stage_vue_map->slots_valid |
+                             (inputs_read & BRW_FS_ONLY_VARYING_INPUT_MASK),
+                             key->base.vue_layout,
+                             prev_stage_vue_map->num_pos_slots);
       } else {
          brw_compute_vue_map(devinfo, &vue_map, inputs_read,
                              key->base.vue_layout, 1 /* pos_slots */);
@@ -1596,7 +1605,7 @@ brw_compile_fs(const struct brw_compiler *compiler,
 
          if (!vmulti && devinfo->ver >= 20 &&
              max_dispatch_width >= 32 &&
-             (!beyond_threshold[2] || INTEL_SIMD_FORCE(4X8)) &&
+             (!beyond_threshold[2] || INTEL_SIMD_FORCE(2X16)) &&
              2 * prog_data->num_varying_inputs <= MAX_VARYING &&
              INTEL_SIMD_FORCE(2X16)) {
             /* Try a dual-SIMD16 compile */
@@ -1839,10 +1848,14 @@ brw_compute_sbe_per_primitive_urb_read(uint64_t inputs_read,
    /* Not loading any per-primitive data in this case, the push constants
     * should be adjusted though.
     */
-   if (mue_map->wa_18019110168_active) {
+   if (mue_map->wa_18019110168_active || first_read == UINT32_MAX) {
       *out_read_offset = *out_read_length = 0;
    } else {
-      *out_read_offset = DIV_ROUND_UP(first_read, 32);
-      *out_read_length = DIV_ROUND_UP(num_varyings, 2);
+      /* Reads need to be aligned to 32B, so if the first one is unaligned we
+       * need to increase the length by one to cover a 32B aligned area.
+       */
+      const bool first_read_unaligned = first_read % 32 != 0;
+      *out_read_offset = first_read / 32;
+      *out_read_length = DIV_ROUND_UP(num_varyings + first_read_unaligned, 2);
    }
 }

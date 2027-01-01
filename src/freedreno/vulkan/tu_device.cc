@@ -9,6 +9,13 @@
 
 #include "tu_device.h"
 
+#ifdef MAJOR_IN_MKDEV
+#include <sys/mkdev.h>
+#endif
+#ifdef MAJOR_IN_SYSMACROS
+#include <sys/sysmacros.h>
+#endif
+
 #include "drm-uapi/drm_fourcc.h"
 #include "git_sha1.h"
 #include "perfcntrs/freedreno_perfcntr.h"
@@ -375,6 +382,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .EXT_physical_device_drm = !is_kgsl(device->instance),
       .EXT_pipeline_creation_cache_control = true,
       .EXT_pipeline_creation_feedback = true,
+      .EXT_pipeline_robustness = true,
 #ifdef TU_USE_WSI_PLATFORM
       .EXT_present_timing = device->info->props.has_persistent_counter,
 #endif
@@ -435,7 +443,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .QCOM_rotated_copy_commands = true,
       .VALVE_buffer_device_address_allocation_alignment =
          device->has_iova_align,
-      .VALVE_fragment_density_map_layered = true,
+      .VALVE_fragment_density_map_layered = device->info->props.has_hw_multiview,
       .VALVE_mutable_descriptor_type = true,
    } };
 }
@@ -571,7 +579,7 @@ tu_get_features(struct tu_physical_device *pdevice,
    features->vulkanMemoryModel                   = true;
    features->vulkanMemoryModelDeviceScope        = true;
    features->vulkanMemoryModelAvailabilityVisibilityChains = true;
-   features->shaderOutputViewportIndex           = true;
+   features->shaderOutputViewportIndex           = pdevice->info->props.has_hw_multiview;
    features->shaderOutputLayer                   = true;
    features->subgroupBroadcastDynamicId          = true;
 
@@ -937,7 +945,7 @@ tu_get_features(struct tu_physical_device *pdevice,
    features->textureBlockMatch = pdevice->vk.supported_extensions.QCOM_image_processing;
 
    /* VK_VALVE_fragment_density_map_layered */
-   features->fragmentDensityMapLayered = true;
+   features->fragmentDensityMapLayered = pdevice->info->props.has_hw_multiview;
 
    /* VK_EXT_dynamic_rendering_unused_attachments */
    features->dynamicRenderingUnusedAttachments = true;
@@ -1638,7 +1646,8 @@ tu_get_properties(struct tu_physical_device *pdevice,
    };
 
    /* VK_VALVE_fragment_density_map_layered */
-   props->maxFragmentDensityMapLayers = MAX_VIEWS;
+   props->maxFragmentDensityMapLayers =
+      pdevice->info->props.has_hw_multiview ? MAX_VIEWS : 1;
 
    /* VK_QCOM_image_processing */
    props->maxWeightFilterPhases = 1024;
@@ -1827,6 +1836,17 @@ tu_physical_device_init(struct tu_physical_device *device,
       device->memory.type_count++;
    }
 
+   /* kgsl leaves local_major/minor zeroed, which is fine as it only ever
+    * exposes a single device.
+    */
+   device->memory_budget = vk_memory_budget_acquire(
+      makedev(device->local_major, device->local_minor));
+   if (!device->memory_budget) {
+      result = vk_startup_errorf(instance, VK_ERROR_OUT_OF_HOST_MEMORY,
+                                 "memory budget alloc fail");
+      goto fail_free_name;
+   }
+
    /* Provide fallback UBWC config values if the kernel doesn't support
     * providing them. This should match what the kernel programs.
     */
@@ -1854,7 +1874,7 @@ tu_physical_device_init(struct tu_physical_device *device,
                                     NULL, NULL, NULL, /* We set up extensions later */
                                     &dispatch_table);
    if (result != VK_SUCCESS)
-      goto fail_free_name;
+      goto fail_release_budget;
 
    get_device_extensions(device, &device->vk.supported_extensions);
    tu_get_features(device, &device->vk.supported_features);
@@ -1894,7 +1914,7 @@ tu_physical_device_init(struct tu_physical_device *device,
    if (result != VK_SUCCESS) {
       vk_startup_errorf(instance, result, "WSI init failure");
       vk_physical_device_finish(&device->vk);
-      goto fail_free_name;
+      goto fail_release_budget;
    }
 #endif
 
@@ -1912,6 +1932,8 @@ tu_physical_device_init(struct tu_physical_device *device,
 
    return VK_SUCCESS;
 
+fail_release_budget:
+   vk_memory_budget_release(device->memory_budget);
 fail_free_name:
    vk_free(&instance->vk.alloc, const_cast<char *>(device->name));
    return result;
@@ -1933,6 +1955,8 @@ tu_physical_device_finish(struct tu_physical_device *device)
 
    disk_cache_destroy(device->vk.disk_cache);
    vk_free(&device->instance->vk.alloc, const_cast<char *>(device->name));
+
+   vk_memory_budget_release(device->memory_budget);
 
    vk_physical_device_finish(&device->vk);
 }
@@ -2184,7 +2208,7 @@ tu_GetPhysicalDeviceMemoryProperties2(VkPhysicalDevice pdev,
       case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT: {
          VkPhysicalDeviceMemoryBudgetPropertiesEXT *memory_budget_props =
             static_cast<VkPhysicalDeviceMemoryBudgetPropertiesEXT *>(ext);
-         memory_budget_props->heapUsage[0] = p_atomic_read(&physical_device->heap.used);
+         memory_budget_props->heapUsage[0] = vk_memory_budget_used(physical_device->memory_budget, 0);
          memory_budget_props->heapBudget[0] = tu_get_budget_memory(physical_device, memory_budget_props->heapUsage[0]);
 
          /* The heapBudget and heapUsage values must be zero for array elements
@@ -2904,6 +2928,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
    device->instance = physical_device->instance;
    device->physical_device = physical_device;
    device->device_idx = device->physical_device->device_count++;
+   device->vm_bind_fence_fd = -1;
 
    result = tu_drm_device_init(device);
    if (result != VK_SUCCESS) {
@@ -2936,8 +2961,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
 
    u_rwlock_init(&device->dma_bo_lock);
    u_rwlock_init(&device->vm_bind_fence_lock);
-   pthread_mutex_init(&device->submit_mutex, NULL);
-   device->vm_bind_fence_fd = -1;
+   mtx_init(&device->submit_mutex, mtx_plain);
 
    if (physical_device->has_set_iova) {
       mtx_init(&device->vma_mutex, mtx_plain);
@@ -3410,9 +3434,6 @@ tu_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
 
    tu_bo_finish(device, device->global_bo);
 
-   if (device->vm_bind_fence_fd != -1)
-      close(device->vm_bind_fence_fd);
-
    if (device->vis_stream_bo)
       tu_bo_finish(device, device->vis_stream_bo);
 
@@ -3549,9 +3570,8 @@ static VkResult
 tu_add_to_heap(struct tu_device *dev, struct tu_bo *bo)
 {
    struct tu_memory_heap *mem_heap = &dev->physical_device->heap;
-   uint64_t mem_heap_used = p_atomic_add_return(&mem_heap->used, bo->size);
-   if (mem_heap_used > mem_heap->size) {
-      p_atomic_add(&mem_heap->used, -bo->size);
+   if (!vk_memory_budget_try_add(dev->physical_device->memory_budget, 0,
+                                 bo->size, mem_heap->size)) {
       tu_bo_finish(dev, bo);
       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                        "Out of heap memory");
@@ -3644,7 +3664,8 @@ _tu_destroy_memory(struct tu_device *device,
                   struct tu_device_memory *mem)
 {
    if (mem->bo) {
-      p_atomic_add(&device->physical_device->heap.used, -mem->bo->size);
+      vk_memory_budget_sub(device->physical_device->memory_budget, 0,
+                           mem->bo->size);
       tu_bo_finish(device, mem->bo);
    }
 
@@ -3713,7 +3734,8 @@ tu_AllocateMemory(VkDevice _device,
    assert(pAllocateInfo->sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
 
    struct tu_memory_heap *mem_heap = &device->physical_device->heap;
-   uint64_t mem_heap_used = p_atomic_read(&mem_heap->used);
+   uint64_t mem_heap_used =
+      vk_memory_budget_used(device->physical_device->memory_budget, 0);
    if (mem_heap_used > mem_heap->size)
       return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
 
@@ -4288,7 +4310,7 @@ tu_CreateFramebuffer(VkDevice _device,
                struct fdl_lrz_fdm_extra_size extra_size =
                   TU_CALLX(device, fdl6_lrz_get_max_fdm_extra_size)(
                      device->physical_device->info, image_info->width,
-                     image_info->height, pass->attachments[0].samples,
+                     image_info->height, pass->attachments[i].samples,
                      image_info->layerCount);
                framebuffer->max_tile_w_constraint = extra_size.extra_width;
                framebuffer->max_tile_h_constraint = extra_size.extra_height;

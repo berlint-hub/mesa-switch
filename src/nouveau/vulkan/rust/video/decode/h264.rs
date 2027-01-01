@@ -182,6 +182,12 @@ fn addr_hi(addr: u64) -> u32 {
     (addr >> 8).try_into().unwrap()
 }
 
+/// The two's complement bit pattern of `v`, for hardware fields that are
+/// unsigned but hold signed values.
+fn i32_to_bits(v: i32) -> u32 {
+    v as u32
+}
+
 /// Address (already shifted right by 8, as the hardware expects) of the given
 /// plane and DPB array layer of an image. For "separated" DPB the layer is 0
 /// and this is just the plane base address; for "layered" DPB the layer selects
@@ -214,13 +220,13 @@ impl Decoder {
     fn get_ith_planned_slot(
         begin_info: &VkVideoBeginCodingInfoKHR,
         i: usize,
-    ) -> (VkVideoReferenceSlotInfoKHR, SlotKey) {
+    ) -> (VkVideoReferenceSlotInfoKHR, Option<SlotKey>) {
         if i >= begin_info.referenceSlotCount as usize {
             panic!("Invalid reference slot index {i}");
         }
 
         let ref_slot = unsafe { *begin_info.pReferenceSlots.add(i as usize) };
-        let key = slot_key(unsafe { &*ref_slot.pPictureResource });
+        let key = unsafe { ref_slot.pPictureResource.as_ref() }.map(slot_key);
 
         (ref_slot, key)
     }
@@ -254,8 +260,12 @@ impl Decoder {
             let (ref_slot, key) =
                 Self::get_ith_planned_slot(begin_info, i as usize);
 
+            // A NULL pPictureResource with a non-negative slotIndex
+            // deactivates the DPB slot, so its picture is not kept.
             if ref_slot.slotIndex >= 0 {
-                keep.insert(key);
+                if let Some(key) = key {
+                    keep.insert(key);
+                }
             }
         }
 
@@ -418,16 +428,16 @@ impl Decoder {
 
             dpb_entry.FieldOrderCnt[0] =
                 if vk_ref_info.PicOrderCnt[0] != i32::MAX {
-                    vk_ref_info.PicOrderCnt[0].try_into().unwrap()
+                    i32_to_bits(vk_ref_info.PicOrderCnt[0])
                 } else {
-                    vk_ref_info.PicOrderCnt[1].try_into().unwrap()
+                    i32_to_bits(vk_ref_info.PicOrderCnt[1])
                 };
 
             dpb_entry.FieldOrderCnt[1] =
                 if vk_ref_info.PicOrderCnt[1] != i32::MAX {
-                    vk_ref_info.PicOrderCnt[1].try_into().unwrap()
+                    i32_to_bits(vk_ref_info.PicOrderCnt[1])
                 } else {
-                    vk_ref_info.PicOrderCnt[0].try_into().unwrap()
+                    i32_to_bits(vk_ref_info.PicOrderCnt[0])
                 };
 
             dpb_entry.FrameIdx = vk_ref_info.FrameNum.try_into().unwrap();

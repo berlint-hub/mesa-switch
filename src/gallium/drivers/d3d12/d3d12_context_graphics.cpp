@@ -315,17 +315,18 @@ d3d12_create_blend_state(struct pipe_context *pctx,
          state->blend_factor_flags |= need_blend_factor_alpha((pipe_blendfactor) rt->alpha_src_factor);
          state->blend_factor_flags |= need_blend_factor_alpha((pipe_blendfactor) rt->alpha_dst_factor);
 
-         if (state->blend_factor_flags == (D3D12_BLEND_FACTOR_COLOR | D3D12_BLEND_FACTOR_ALPHA) &&
-             (d3d12_debug & D3D12_DEBUG_VERBOSE)) {
-            /* We can't set a blend factor for both constant color and constant alpha */
-            debug_printf("D3D12: unsupported blend factors combination (const color and const alpha)\n");
-         }
-
          if (util_blend_state_is_dual(blend_state, i))
             state->is_dual_src = true;
       }
 
       state->desc.RenderTarget[i].RenderTargetWriteMask = color_write_mask(rt->colormask);
+   }
+
+   if ((state->blend_factor_flags & (D3D12_BLEND_FACTOR_COLOR | D3D12_BLEND_FACTOR_ALPHA)) ==
+       (D3D12_BLEND_FACTOR_COLOR | D3D12_BLEND_FACTOR_ALPHA) &&
+       (d3d12_debug & D3D12_DEBUG_VERBOSE)) {
+      /* We can't set a blend factor for both constant color and constant alpha */
+      debug_printf("D3D12: unsupported blend factors combination (const color and const alpha)\n");
    }
 
    return state;
@@ -1534,13 +1535,25 @@ static void
 update_so_fill_buffer_count(struct d3d12_context *ctx,
                             struct pipe_resource *fill_buffer,
                             unsigned fill_buffer_offset,
-                            unsigned value)
+                            uint32_t value)
 {
-   struct pipe_transfer *transfer = NULL;
-   uint32_t *ptr = (uint32_t *)pipe_buffer_map_range(&ctx->base, fill_buffer,
-      fill_buffer_offset, sizeof(uint32_t), PIPE_MAP_WRITE, &transfer);
-   *ptr = value;
-   pipe_buffer_unmap(&ctx->base, transfer);
+   struct pipe_resource *src_buf = NULL;
+   struct pipe_resource *releasebuf = NULL;
+   unsigned src_offset = 0;
+
+   u_upload_data(ctx->base.stream_uploader, 0, sizeof(value), 4,
+                 &value, &src_offset, &src_buf, &releasebuf);
+   pipe_resource_release(&ctx->base, releasebuf);
+   if (!src_buf)
+      return;
+
+   u_upload_unmap(ctx->base.stream_uploader);
+   if (ctx->current_predication)
+      ctx->cmdlist->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+   pipe_buffer_copy(&ctx->base, fill_buffer, src_buf,
+                    fill_buffer_offset, src_offset, sizeof(value));
+   if (ctx->current_predication)
+      d3d12_enable_predication(ctx);
 }
 
 static void
@@ -1750,7 +1763,8 @@ d3d12_enable_fake_so_buffers(struct d3d12_context *ctx, unsigned factor)
    if (ctx->fake_so_buffer_factor == factor)
       return true;
 
-   d3d12_disable_fake_so_buffers(ctx);
+   if (!d3d12_disable_fake_so_buffers(ctx))
+      return false;
 
    for (unsigned i = 0; i < ctx->gfx_pipeline_state.num_so_targets; ++i) {
       struct d3d12_stream_output_target *target = (struct d3d12_stream_output_target *)ctx->so_targets[i];
@@ -1800,6 +1814,87 @@ d3d12_enable_fake_so_buffers(struct d3d12_context *ctx, unsigned factor)
    return true;
 }
 
+static bool
+copy_back_fake_so_target(struct d3d12_context *ctx, unsigned i,
+                         struct d3d12_stream_output_target *target,
+                         struct d3d12_stream_output_target *fake_target)
+{
+   d3d12_compute_transform_key count_key;
+   memset(&count_key, 0, sizeof(count_key));
+   count_key.type = d3d12_compute_transform_type::fake_so_buffer_vertex_count;
+   struct d3d12_shader_selector *cs_count = d3d12_get_compute_transform(ctx, &count_key);
+   if (!cs_count)
+      return false;
+
+   d3d12_compute_transform_key copy_key;
+   memset(&copy_key, 0, sizeof(copy_key));
+   copy_key.type = d3d12_compute_transform_type::fake_so_buffer_copy_back;
+   copy_key.fake_so_buffer_copy_back.stride = ctx->gfx_pipeline_state.so_info.stride[i];
+   for (unsigned j = 0; j < ctx->gfx_pipeline_state.so_info.num_outputs; ++j) {
+      auto& output = ctx->gfx_pipeline_state.so_info.output[j];
+      if (output.output_buffer != i)
+         continue;
+
+      if (copy_key.fake_so_buffer_copy_back.num_ranges > 0) {
+         auto& last_range = copy_key.fake_so_buffer_copy_back.ranges[copy_key.fake_so_buffer_copy_back.num_ranges - 1];
+         if (output.dst_offset * 4 == static_cast<unsigned>(last_range.offset + last_range.size)) {
+            last_range.size += static_cast<uint16_t>(output.num_components * 4);
+            continue;
+         }
+      }
+
+      auto& new_range = copy_key.fake_so_buffer_copy_back.ranges[copy_key.fake_so_buffer_copy_back.num_ranges++];
+      new_range.offset = static_cast<uint16_t>(output.dst_offset * 4);
+      new_range.size = static_cast<uint16_t>(output.num_components * 4);
+   }
+   struct d3d12_shader_selector *cs_copy = d3d12_get_compute_transform(ctx, &copy_key);
+   if (!d3d12_prepare_compute_transform(ctx, cs_copy, true))
+      return false;
+
+   ctx->base.bind_compute_state(&ctx->base, cs_count);
+
+   ctx->transform_state_vars[0] = ctx->gfx_pipeline_state.so_info.stride[i];
+   ctx->transform_state_vars[1] = ctx->fake_so_buffer_factor;
+
+   pipe_shader_buffer new_cs_ssbos[3];
+   new_cs_ssbos[0].buffer = fake_target->fill_buffer;
+   new_cs_ssbos[0].buffer_offset = fake_target->fill_buffer_offset;
+   new_cs_ssbos[0].buffer_size = fake_target->fill_buffer->width0 - fake_target->fill_buffer_offset;
+
+   new_cs_ssbos[1].buffer = target->fill_buffer;
+   new_cs_ssbos[1].buffer_offset = target->fill_buffer_offset;
+   new_cs_ssbos[1].buffer_size = target->fill_buffer->width0 - target->fill_buffer_offset;
+   ctx->base.set_shader_buffers(&ctx->base, MESA_SHADER_COMPUTE, 0, 2, new_cs_ssbos, 2);
+
+   pipe_grid_info grid = {};
+   grid.block[0] = grid.block[1] = grid.block[2] = 1;
+   grid.grid[0] = grid.grid[1] = grid.grid[2] = 1;
+   if (!d3d12_launch_grid_internal(ctx, &grid))
+      return false;
+
+   ctx->base.bind_compute_state(&ctx->base, cs_copy);
+
+   ctx->transform_state_vars[0] = ctx->fake_so_buffer_factor;
+
+   new_cs_ssbos[0].buffer = target->base.buffer;
+   new_cs_ssbos[0].buffer_offset = target->base.buffer_offset;
+   new_cs_ssbos[0].buffer_size = target->base.buffer_size;
+   new_cs_ssbos[1].buffer = fake_target->base.buffer;
+   new_cs_ssbos[1].buffer_offset = fake_target->base.buffer_offset;
+   new_cs_ssbos[1].buffer_size = fake_target->base.buffer_size;
+   ctx->base.set_shader_buffers(&ctx->base, MESA_SHADER_COMPUTE, 0, 2, new_cs_ssbos, 2);
+
+   pipe_constant_buffer cbuf = {};
+   cbuf.buffer = fake_target->fill_buffer;
+   cbuf.buffer_offset = fake_target->fill_buffer_offset;
+   cbuf.buffer_size = fake_target->fill_buffer->width0 - cbuf.buffer_offset;
+   ctx->base.set_constant_buffer(&ctx->base, MESA_SHADER_COMPUTE, 1, &cbuf);
+
+   grid.indirect = fake_target->fill_buffer;
+   grid.indirect_offset = fake_target->fill_buffer_offset + 4;
+   return d3d12_launch_grid_internal(ctx, &grid);
+}
+
 bool
 d3d12_disable_fake_so_buffers(struct d3d12_context *ctx)
 {
@@ -1809,12 +1904,13 @@ d3d12_disable_fake_so_buffers(struct d3d12_context *ctx)
    d3d12_flush_cmdlist_and_wait(ctx);
 
    bool cs_state_saved = false;
+   bool ret = true;
    d3d12_compute_transform_save_restore save;
 
    for (unsigned i = 0; i < ctx->gfx_pipeline_state.num_so_targets; ++i) {
       struct d3d12_stream_output_target *target = (struct d3d12_stream_output_target *)ctx->so_targets[i];
       struct d3d12_stream_output_target *fake_target = (struct d3d12_stream_output_target *)ctx->fake_so_targets[i];
-      
+
       if (fake_target == NULL)
          continue;
 
@@ -1823,69 +1919,8 @@ d3d12_disable_fake_so_buffers(struct d3d12_context *ctx)
          d3d12_save_compute_transform_state(ctx, &save);
       }
 
-      d3d12_compute_transform_key key;
-      memset(&key, 0, sizeof(key));
-      key.type = d3d12_compute_transform_type::fake_so_buffer_vertex_count;
-      ctx->base.bind_compute_state(&ctx->base, d3d12_get_compute_transform(ctx, &key));
-
-      ctx->transform_state_vars[0] = ctx->gfx_pipeline_state.so_info.stride[i];
-      ctx->transform_state_vars[1] = ctx->fake_so_buffer_factor;
-
-      pipe_shader_buffer new_cs_ssbos[3];
-      new_cs_ssbos[0].buffer = fake_target->fill_buffer;
-      new_cs_ssbos[0].buffer_offset = fake_target->fill_buffer_offset;
-      new_cs_ssbos[0].buffer_size = fake_target->fill_buffer->width0 - fake_target->fill_buffer_offset;
-
-      new_cs_ssbos[1].buffer = target->fill_buffer;
-      new_cs_ssbos[1].buffer_offset = target->fill_buffer_offset;
-      new_cs_ssbos[1].buffer_size = target->fill_buffer->width0 - target->fill_buffer_offset;
-      ctx->base.set_shader_buffers(&ctx->base, MESA_SHADER_COMPUTE, 0, 2, new_cs_ssbos, 2);
-
-      pipe_grid_info grid = {};
-      grid.block[0] = grid.block[1] = grid.block[2] = 1;
-      grid.grid[0] = grid.grid[1] = grid.grid[2] = 1;
-      ctx->base.launch_grid(&ctx->base, &grid);
-
-      key.type = d3d12_compute_transform_type::fake_so_buffer_copy_back;
-      key.fake_so_buffer_copy_back.stride = ctx->gfx_pipeline_state.so_info.stride[i];
-      for (unsigned j = 0; j < ctx->gfx_pipeline_state.so_info.num_outputs; ++j) {
-         auto& output = ctx->gfx_pipeline_state.so_info.output[j];
-         if (output.output_buffer != i)
-            continue;
-
-         if (key.fake_so_buffer_copy_back.num_ranges > 0) {
-            auto& last_range = key.fake_so_buffer_copy_back.ranges[key.fake_so_buffer_copy_back.num_ranges - 1];
-            if (output.dst_offset * 4 == static_cast<unsigned>(last_range.offset + last_range.size)) {
-               last_range.size += static_cast<uint16_t>(output.num_components * 4);
-               continue;
-            }
-         }
-
-         auto& new_range = key.fake_so_buffer_copy_back.ranges[key.fake_so_buffer_copy_back.num_ranges++];
-         new_range.offset = static_cast<uint16_t>(output.dst_offset * 4);
-         new_range.size = static_cast<uint16_t>(output.num_components * 4);
-      }
-      ctx->base.bind_compute_state(&ctx->base, d3d12_get_compute_transform(ctx, &key));
-
-      ctx->transform_state_vars[0] = ctx->fake_so_buffer_factor;
-
-      new_cs_ssbos[0].buffer = target->base.buffer;
-      new_cs_ssbos[0].buffer_offset = target->base.buffer_offset;
-      new_cs_ssbos[0].buffer_size = target->base.buffer_size;
-      new_cs_ssbos[1].buffer = fake_target->base.buffer;
-      new_cs_ssbos[1].buffer_offset = fake_target->base.buffer_offset;
-      new_cs_ssbos[1].buffer_size = fake_target->base.buffer_size;
-      ctx->base.set_shader_buffers(&ctx->base, MESA_SHADER_COMPUTE, 0, 2, new_cs_ssbos, 2);
-
-      pipe_constant_buffer cbuf = {};
-      cbuf.buffer = fake_target->fill_buffer;
-      cbuf.buffer_offset = fake_target->fill_buffer_offset;
-      cbuf.buffer_size = fake_target->fill_buffer->width0 - cbuf.buffer_offset;
-      ctx->base.set_constant_buffer(&ctx->base, MESA_SHADER_COMPUTE, 1, &cbuf);
-
-      grid.indirect = fake_target->fill_buffer;
-      grid.indirect_offset = fake_target->fill_buffer_offset + 4;
-      ctx->base.launch_grid(&ctx->base, &grid);
+      if (!copy_back_fake_so_target(ctx, i, target, fake_target))
+         ret = false;
 
       pipe_so_target_reference(&ctx->fake_so_targets[i], NULL);
       ctx->fake_so_buffer_views[i].SizeInBytes = 0;
@@ -1903,7 +1938,7 @@ d3d12_disable_fake_so_buffers(struct d3d12_context *ctx)
    if (cs_state_saved)
       d3d12_restore_compute_transform_state(ctx, &save);
 
-   return true;
+   return ret;
 }
 
 static void
@@ -2242,12 +2277,16 @@ d3d12_get_timestamp(struct pipe_context *pctx)
 {
    struct d3d12_context *ctx = d3d12_context(pctx);
 
-   if (!ctx->timestamp_query)
-      ctx->timestamp_query =  pctx->create_query(pctx, PIPE_QUERY_TIMESTAMP, 0);
+   if (!ctx->timestamp_query) {
+      ctx->timestamp_query = pctx->create_query(pctx, PIPE_QUERY_TIMESTAMP, 0);
+      if (!ctx->timestamp_query)
+         return 0;
+   }
 
    pipe_query_result result;
    pctx->end_query(pctx, ctx->timestamp_query);
-   pctx->get_query_result(pctx, ctx->timestamp_query, true, &result);
+   if (!pctx->get_query_result(pctx, ctx->timestamp_query, true, &result))
+      return 0;
    return result.u64;
 }
 

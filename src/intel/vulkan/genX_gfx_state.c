@@ -939,22 +939,23 @@ update_sbe(struct anv_gfx_dynamic_state *hw_state,
    SET(SBE, sbe.ConstantInterpolationEnable, flat_inputs);
    SET(SBE, sbe.VertexAttributesBypass, fs_prog_data->vertex_attributes_bypass);
 
-   if (mesh_prog_data == NULL) {
-      for (uint8_t idx = 0; idx < fs_prog_data->urb_setup_attribs_count; idx++) {
-         gl_varying_slot attr = fs_prog_data->urb_setup_attribs[idx];
-         int input_index = fs_prog_data->urb_setup[attr];
+   uint32_t point_sprite_enable = 0;
+   for (uint8_t idx = 0; idx < fs_prog_data->urb_setup_attribs_count; idx++) {
+      gl_varying_slot attr = fs_prog_data->urb_setup_attribs[idx];
+      int input_index = fs_prog_data->urb_setup[attr];
 
-         assert(0 <= input_index);
+      assert(0 <= input_index);
 
-         if (attr == VARYING_SLOT_PNTC) {
-            SET(SBE, sbe.PointSpriteTextureCoordinateEnable, 1 << input_index);
-            continue;
-         }
+      if (attr == VARYING_SLOT_PNTC) {
+         point_sprite_enable |= BITFIELD_BIT(input_index);
+         continue;
+      }
 
-         const int slot = vue_map->varying_to_slot[attr];
-         if (slot == -1)
-            continue;
+      const int slot = vue_map->varying_to_slot[attr];
+      if (slot == -1)
+         continue;
 
+      if (mesh_prog_data == NULL) {
          /* We have to subtract two slots to account for the URB entry output
           * read offset in the VS and GS stages.
           */
@@ -973,10 +974,16 @@ update_sbe(struct anv_gfx_dynamic_state *hw_state,
             assert(source_attr == input_index);
          }
       }
-
+   }
+   /* Only update the 3DSTATE_SBE vertex URB read offset/length if we're in
+    * non mesh pipeline because mesh has that value in the 3DSTATE_SBE_MESH
+    * instruction.
+    */
+   if (mesh_prog_data == NULL) {
       SET(SBE, sbe.VertexURBEntryReadOffset, vertex_read_offset);
       SET(SBE, sbe.VertexURBEntryReadLength, vertex_read_length);
    }
+   SET(SBE, sbe.PointSpriteTextureCoordinateEnable, point_sprite_enable);
 
    /* Ask the hardware to supply PrimitiveID if the fragment shader reads it
     * but a previous stage didn't write one.
@@ -2441,16 +2448,11 @@ cmd_buffer_flush_gfx_runtime_state(struct anv_gfx_dynamic_state *hw_state,
       update_ps_extra_wm(hw_state, gfx, device);
    }
 
-   if (gfx->dirty &
-#if GFX_VERx10 >= 125
-       ANV_CMD_DIRTY_PS
-#else
-       (ANV_CMD_DIRTY_PS | ANV_CMD_DIRTY_OCCLUSION_QUERY_ACTIVE)
-#endif
-      )
+   if (gfx->dirty & (ANV_CMD_DIRTY_PS | ANV_CMD_DIRTY_OCCLUSION_QUERY_ACTIVE))
       update_ps_extra_has_uav(hw_state, gfx);
 
    if ((gfx->dirty & ANV_CMD_DIRTY_PS) ||
+       BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_INPUT_ATTACHMENT_MAP) ||
        BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE))
       update_ps_extra_kills_pixel(hw_state, dyn, gfx);
 
@@ -2549,6 +2551,7 @@ cmd_buffer_flush_gfx_runtime_state(struct anv_gfx_dynamic_state *hw_state,
 #if GFX_VER == 9
        /* For the PMA fix */
        (gfx->dirty & ANV_CMD_DIRTY_PS) ||
+       BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_INPUT_ATTACHMENT_MAP) ||
 #endif
        BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_DS_DEPTH_TEST_ENABLE) ||
        BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_DS_DEPTH_WRITE_ENABLE) ||

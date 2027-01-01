@@ -883,6 +883,8 @@ iris_resource_configure_main(const struct iris_screen *screen,
       tiling_flags = ISL_TILING_LINEAR_BIT;
    } else if (templ->bind & PIPE_BIND_SCANOUT) {
       tiling_flags = ISL_TILING_X_BIT;
+   } else if (templ->bind & PIPE_BIND_SHARED) {
+      tiling_flags = ~ISL_TILING_STD_64KB_MASK;
    } else {
       tiling_flags = ISL_TILING_ANY_MASK;
 
@@ -903,6 +905,11 @@ iris_resource_configure_main(const struct iris_screen *screen,
    if (res->mod_info && !isl_drm_modifier_has_aux(modifier))
       usage |= ISL_SURF_USAGE_DISABLE_AUX_BIT;
 
+   else if (!res->mod_info && res->external_format != PIPE_FORMAT_NONE) {
+      usage |= ISL_SURF_USAGE_DISABLE_AUX_BIT;
+      usage |= ISL_SURF_USAGE_PREFER_4K_ALIGNMENT;
+   }
+
    /* On pre-Xe2 platforms, we still have a chance to disable CCS compression
     * in the first query (iris_resource_disable_aux_on_first_query). But that
     * function won't work on Xe2+ platforms because the compression state has
@@ -914,11 +921,6 @@ iris_resource_configure_main(const struct iris_screen *screen,
    else if (screen->devinfo->ver >= 20 && !res->mod_info &&
             (templ->bind & PIPE_BIND_SHARED))
       usage |= ISL_SURF_USAGE_DISABLE_AUX_BIT;
-
-   else if (!res->mod_info && res->external_format != PIPE_FORMAT_NONE) {
-      usage |= ISL_SURF_USAGE_DISABLE_AUX_BIT;
-      usage |= ISL_SURF_USAGE_PREFER_4K_ALIGNMENT;
-   }
 
    else if (templ->bind & PIPE_BIND_CONST_BW)
       usage |= ISL_SURF_USAGE_DISABLE_AUX_BIT;
@@ -1905,6 +1907,8 @@ iris_resource_get_param(struct pipe_screen *pscreen,
          switch (res->surf.tiling) {
          case ISL_TILING_4:      *value = I915_FORMAT_MOD_4_TILED; break;
          case ISL_TILING_Y0:     *value = I915_FORMAT_MOD_Y_TILED; break;
+         case ISL_TILING_SKL_Yf: FALLTHROUGH;
+         case ISL_TILING_ICL_Yf: *value = I915_FORMAT_MOD_Yf_TILED; break;
          case ISL_TILING_X:      *value = I915_FORMAT_MOD_X_TILED; break;
          case ISL_TILING_LINEAR: *value =  DRM_FORMAT_MOD_LINEAR;  break;
          default:
@@ -1985,7 +1989,7 @@ iris_resource_get_handle(struct pipe_screen *pscreen,
    iris_resource_get_param(pscreen, ctx, resource, whandle->plane, 0, 0,
                            PIPE_RESOURCE_PARAM_OFFSET, usage, &offset);
 
-   uint64_t modifier;
+   uint64_t modifier = DRM_FORMAT_MOD_INVALID;
    iris_resource_get_param(pscreen, ctx, resource, whandle->plane, 0, 0,
                            PIPE_RESOURCE_PARAM_MODIFIER, usage, &modifier);
 

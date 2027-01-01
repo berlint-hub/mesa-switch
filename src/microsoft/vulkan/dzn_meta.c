@@ -220,9 +220,6 @@ dzn_meta_indirect_draw_init(struct dzn_device *device,
       ret = vk_error(instance, VK_ERROR_INITIALIZATION_FAILED);
 
 out:
-   if (ret != VK_SUCCESS)
-      dzn_meta_indirect_draw_finish(device, type);
-
    free((void *)desc.CS.pShaderBytecode);
    ralloc_free(nir);
    glsl_type_singleton_decref();
@@ -407,9 +404,6 @@ dzn_meta_triangle_fan_rewrite_index_init(struct dzn_device *device,
       ret = vk_error(instance, VK_ERROR_INITIALIZATION_FAILED);
 
 out:
-   if (ret != VK_SUCCESS)
-      dzn_meta_triangle_fan_rewrite_index_finish(device, old_index_type);
-
    free((void *)desc.CS.pShaderBytecode);
    ralloc_free(nir);
    glsl_type_singleton_decref();
@@ -467,8 +461,8 @@ dzn_meta_blits_get_fs(struct dzn_device *device,
 
    STATIC_ASSERT(sizeof(struct dzn_nir_blit_info) == sizeof(uint32_t));
 
-   struct hash_entry *he =
-      _mesa_hash_table_search(meta->fs, (void *)(uintptr_t)info->hash_key);
+   const void *key = (const void *)(uintptr_t)info->hash_key;
+   struct hash_entry *he = _mesa_hash_table_search(meta->fs, key);
 
    if (!he) {
       nir_shader *nir = dzn_nir_blit_fs(info);
@@ -493,7 +487,10 @@ dzn_meta_blits_get_fs(struct dzn_device *device,
          out->pShaderBytecode = out + 1;
          memcpy((void *)out->pShaderBytecode, bc.pShaderBytecode, bc.BytecodeLength);
          out->BytecodeLength = bc.BytecodeLength;
-         _mesa_hash_table_insert(meta->fs, &info->hash_key, out);
+         if (!_mesa_hash_table_insert(meta->fs, key, out)) {
+            vk_free(&device->vk.alloc, out);
+            out = NULL;
+         }
       }
       free((void *)bc.pShaderBytecode);
       ralloc_free(nir);
@@ -783,16 +780,12 @@ dzn_meta_blits_init(struct dzn_device *device)
    mtx_init(&meta->contexts_lock, mtx_plain);
 
    meta->fs = _mesa_hash_table_create_u32_keys(NULL);
-   if (!meta->fs) {
-      dzn_meta_blits_finish(device);
+   if (!meta->fs)
       return vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
-   }
 
    meta->contexts = _mesa_hash_table_u64_create(NULL);
-   if (!meta->contexts) {
-      dzn_meta_blits_finish(device);
+   if (!meta->contexts)
       return vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
-   }
 
    return VK_SUCCESS;
 }
@@ -815,7 +808,7 @@ dzn_meta_init(struct dzn_device *device)
    struct dzn_physical_device *pdev = container_of(device->vk.physical, struct dzn_physical_device, vk);
    VkResult result = dzn_meta_blits_init(device);
    if (result != VK_SUCCESS)
-      goto out;
+      return result;
 
    for (uint32_t i = 0; i < ARRAY_SIZE(device->indirect_draws); i++) {
       struct dzn_indirect_draw_type type = { .value = i };
@@ -829,21 +822,15 @@ dzn_meta_init(struct dzn_device *device)
          continue;
       result = dzn_meta_indirect_draw_init(device, type);
       if (result != VK_SUCCESS)
-         goto out;
+         return result;
    }
 
    if (!pdev->options15.TriangleFanSupported) {
       for (uint32_t i = 0; i < ARRAY_SIZE(device->triangle_fan); i++) {
          result = dzn_meta_triangle_fan_rewrite_index_init(device, i);
          if (result != VK_SUCCESS)
-            goto out;
+            return result;
       }
-   }
-
-out:
-   if (result != VK_SUCCESS) {
-      dzn_meta_finish(device);
-      return result;
    }
 
    return VK_SUCCESS;

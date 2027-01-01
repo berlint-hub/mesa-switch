@@ -113,8 +113,10 @@ dzn_cmd_buffer_queue_transition_barriers(struct dzn_cmd_buffer *cmdbuf,
          return vk_command_buffer_set_error(&cmdbuf->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
 
       he = _mesa_hash_table_insert(cmdbuf->transition_barriers, res, barriers);
-      if (!he)
+      if (!he) {
+         vk_free(&cmdbuf->vk.pool->alloc, barriers);
          return vk_command_buffer_set_error(&cmdbuf->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
    }
 
    for (uint32_t subres = first_subres; subres < first_subres + subres_count; subres++) {
@@ -481,7 +483,6 @@ dzn_cmd_buffer_reset(struct vk_command_buffer *cbuf, VkCommandBufferResetFlags f
       vk_free(&cmdbuf->vk.pool->alloc, he->data);
    _mesa_hash_table_clear(cmdbuf->rtvs.ht, NULL);
    cmdbuf->null_rtv.ptr = 0;
-   dzn_descriptor_heap_pool_reset(&cmdbuf->rtvs.pool);
    hash_table_foreach(cmdbuf->dsvs.ht, he)
       vk_free(&cmdbuf->vk.pool->alloc, he->data);
    _mesa_hash_table_clear(cmdbuf->dsvs.ht, NULL);
@@ -498,9 +499,6 @@ dzn_cmd_buffer_reset(struct vk_command_buffer *cbuf, VkCommandBufferResetFlags f
    hash_table_foreach(cmdbuf->transition_barriers, he)
       vk_free(&cmdbuf->vk.pool->alloc, he->data);
    _mesa_hash_table_clear(cmdbuf->transition_barriers, NULL);
-   dzn_descriptor_heap_pool_reset(&cmdbuf->dsvs.pool);
-   dzn_descriptor_heap_pool_reset(&cmdbuf->cbv_srv_uav_pool);
-   dzn_descriptor_heap_pool_reset(&cmdbuf->sampler_pool);
 
    if (cmdbuf->vk.state == MESA_VK_COMMAND_BUFFER_STATE_RECORDING &&
        cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY)
@@ -510,6 +508,17 @@ dzn_cmd_buffer_reset(struct vk_command_buffer *cbuf, VkCommandBufferResetFlags f
 
    if (cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY)
       ID3D12CommandAllocator_Reset(cmdbuf->cmdalloc);
+
+   dzn_descriptor_heap_pool_reset(&cmdbuf->rtvs.pool);
+   dzn_descriptor_heap_pool_reset(&cmdbuf->dsvs.pool);
+   /* Keep CPU RTV/DSV heaps pooled until get_rtv/get_dsv handle OOM. */
+   if (flags & VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT) {
+      dzn_descriptor_heap_pool_finish(&cmdbuf->cbv_srv_uav_pool);
+      dzn_descriptor_heap_pool_finish(&cmdbuf->sampler_pool);
+   } else {
+      dzn_descriptor_heap_pool_reset(&cmdbuf->cbv_srv_uav_pool);
+      dzn_descriptor_heap_pool_reset(&cmdbuf->sampler_pool);
+   }
 }
 
 static uint32_t
@@ -915,6 +924,7 @@ dzn_cmd_buffer_collect_queries(struct dzn_cmd_buffer *cmdbuf,
                                     D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_COPY_DEST);
    } else {
       dzn_cmd_buffer_flush_transition_barriers(cmdbuf, qpool->resolve_buffer, 0, 1);
+      dzn_cmd_buffer_flush_transition_barriers(cmdbuf, qpool->collect_buffer, 0, 1);
    }
 
    /* Resolve the valid query regions into the resolve buffer */
@@ -1056,6 +1066,9 @@ dzn_cmd_buffer_gather_queries(struct dzn_cmd_buffer *cmdbuf)
          dzn_cmd_buffer_collect_queries(cmdbuf, qpool, state, 0, qpool->query_count);
       if (result != VK_SUCCESS)
          return result;
+
+      if (!cmdbuf->enhanced_barriers)
+         dzn_cmd_buffer_flush_transition_barriers(cmdbuf, qpool->collect_buffer, 0, 1);
 
       result = dzn_cmd_buffer_collect_query_ops(cmdbuf, qpool, &state->reset, &cmdbuf->queries.reset);
       if (result != VK_SUCCESS)
@@ -1491,8 +1504,9 @@ dzn_CmdPipelineBarrier2_enhanced(VkCommandBuffer commandBuffer,
    if (ma.size == 0)
       return;
 
-   if (!vk_multialloc_alloc(&ma, &cmdbuf->vk.pool->alloc,
-                            VK_SYSTEM_ALLOCATION_SCOPE_COMMAND)) {
+   void *alloc_ptr = vk_multialloc_alloc(&ma, &cmdbuf->vk.pool->alloc,
+                                         VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
+   if (!alloc_ptr) {
       vk_command_buffer_set_error(&cmdbuf->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
       return;
    }
@@ -1635,8 +1649,11 @@ dzn_CmdPipelineBarrier2_enhanced(VkCommandBuffer commandBuffer,
             layout_after_valid_access = valid_access_for_layout(texture_barriers[tbar].LayoutAfter);
          }
 
+         const bool is_undefined_layout_transition =
+            texture_barriers[tbar].LayoutBefore == D3D12_BARRIER_LAYOUT_UNDEFINED &&
+            texture_barriers[tbar].LayoutAfter != D3D12_BARRIER_LAYOUT_UNDEFINED;
          texture_barriers[tbar].AccessBefore = texture_barriers[tbar].SyncBefore == D3D12_BARRIER_SYNC_NONE ||
-                                                texture_barriers[tbar].LayoutBefore == D3D12_BARRIER_LAYOUT_UNDEFINED ?
+                                               is_undefined_layout_transition ?
             D3D12_BARRIER_ACCESS_NO_ACCESS :
             translate_access(info->pImageMemoryBarriers[i].srcAccessMask) &
                cmdbuf->valid_access & image->valid_access & layout_before_valid_access;
@@ -1655,7 +1672,7 @@ dzn_CmdPipelineBarrier2_enhanced(VkCommandBuffer commandBuffer,
          texture_barriers[tbar].Subresources.NumPlanes = util_bitcount(aspect);
          texture_barriers[tbar].pResource = image->res;
          texture_barriers[tbar].Flags = D3D12_TEXTURE_BARRIER_FLAG_NONE;
-         if (texture_barriers[tbar].LayoutBefore == D3D12_BARRIER_LAYOUT_UNDEFINED)
+         if (is_undefined_layout_transition)
             texture_barriers[tbar].Flags |= D3D12_TEXTURE_BARRIER_FLAG_DISCARD;
          ++tbar;
       }
@@ -1665,7 +1682,7 @@ dzn_CmdPipelineBarrier2_enhanced(VkCommandBuffer commandBuffer,
 
    ID3D12GraphicsCommandList8_Barrier(cmdbuf->cmdlist8, num_barrier_groups, groups);
 
-   vk_free(&cmdbuf->vk.pool->alloc, global_barriers);
+   vk_free(&cmdbuf->vk.pool->alloc, alloc_ptr);
 }
 
 static D3D12_CPU_DESCRIPTOR_HANDLE
@@ -1963,6 +1980,60 @@ dzn_cmd_buffer_clear_rects_with_copy(struct dzn_cmd_buffer *cmdbuf,
 }
 
 static VkClearColorValue
+dzn_truncate_uint_clear_color(enum pipe_format pfmt,
+                              const VkClearColorValue *col)
+{
+   VkClearColorValue out = *col;
+
+   if (!util_format_is_pure_uint(pfmt))
+      return out;
+
+   const struct util_format_description *fmt_desc = util_format_description(pfmt);
+   for (uint32_t i = 0; i < 4; i++) {
+      unsigned char swz = fmt_desc->swizzle[i];
+      if (swz <= PIPE_SWIZZLE_W &&
+          fmt_desc->channel[swz].size > 0 &&
+          fmt_desc->channel[swz].size < 32)
+         out.uint32[i] &= BITFIELD_MASK(fmt_desc->channel[swz].size);
+   }
+
+   return out;
+}
+
+static bool
+dzn_clear_color_to_float(enum pipe_format pfmt,
+                         const VkClearColorValue *color,
+                         float vals[4])
+{
+   if (util_format_is_pure_integer(pfmt)) {
+      const struct util_format_description *fmt_desc = util_format_description(pfmt);
+      bool is_sint = util_format_is_pure_sint(pfmt);
+      for (uint32_t i = 0; i < 4; i++) {
+         unsigned char swz = fmt_desc->swizzle[i];
+         if (swz > PIPE_SWIZZLE_W) {
+            vals[i] = 0.0f;
+            continue;
+         }
+         if (is_sint) {
+            vals[i] = (float)color->int32[i];
+            if (vals[i] < -2147483648.0f || vals[i] >= 2147483648.0f ||
+                color->int32[i] != (int32_t)vals[i])
+               return false;
+         } else {
+            vals[i] = (float)color->uint32[i];
+            if (vals[i] >= 4294967296.0f ||
+                color->uint32[i] != (uint32_t)vals[i])
+               return false;
+         }
+      }
+   } else {
+      memcpy(vals, color->float32, sizeof(float) * 4);
+   }
+
+   return true;
+}
+
+static VkClearColorValue
 adjust_clear_color(struct dzn_physical_device *pdev,
                    VkFormat format, const VkClearColorValue *col)
 {
@@ -2179,35 +2250,18 @@ dzn_cmd_buffer_clear_attachment(struct dzn_cmd_buffer *cmdbuf,
          }
       }
    } else if (aspects & VK_IMAGE_ASPECT_COLOR_BIT) {
-      VkClearColorValue color = adjust_clear_color(pdev, view->vk.format, &value->color);
-      bool clear_with_cpy = false;
+      enum pipe_format pfmt = vk_format_to_pipe_format(view->vk.format);
+      VkClearColorValue raw_color =
+         dzn_truncate_uint_clear_color(pfmt, &value->color);
+      VkClearColorValue color =
+         adjust_clear_color(pdev, view->vk.format, &raw_color);
       float vals[4];
-
-      if (vk_format_is_sint(view->vk.format)) {
-         for (uint32_t i = 0; i < 4; i++) {
-            vals[i] = color.int32[i];
-            if (color.int32[i] != (int32_t)vals[i]) {
-               clear_with_cpy = true;
-               break;
-            }
-         }
-      } else if (vk_format_is_uint(view->vk.format)) {
-         for (uint32_t i = 0; i < 4; i++) {
-            vals[i] = color.uint32[i];
-            if (color.uint32[i] != (uint32_t)vals[i]) {
-               clear_with_cpy = true;
-               break;
-            }
-         }
-      } else {
-         for (uint32_t i = 0; i < 4; i++)
-            vals[i] = color.float32[i];
-      }
+      bool clear_with_cpy = !dzn_clear_color_to_float(pfmt, &color, vals);
 
       if (clear_with_cpy) {
          dzn_cmd_buffer_clear_rects_with_copy(cmdbuf, image,
                                               VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                                              &value->color,
+                                              &raw_color,
                                               &range, rect_count, rects);
       } else {
          if (cmdbuf->enhanced_barriers) {
@@ -2250,36 +2304,21 @@ dzn_cmd_buffer_clear_color(struct dzn_cmd_buffer *cmdbuf,
 {
    struct dzn_physical_device *pdev =
       container_of(cmdbuf->vk.base.device->physical, struct dzn_physical_device, vk);
+   enum pipe_format pfmt = vk_format_to_pipe_format(image->vk.format);
+   VkClearColorValue raw_color = dzn_truncate_uint_clear_color(pfmt, col);
    if (!(image->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) ||
        cmdbuf->type != D3D12_COMMAND_LIST_TYPE_DIRECT) {
-      dzn_cmd_buffer_clear_ranges_with_copy(cmdbuf, image, layout, col, range_count, ranges);
+      dzn_cmd_buffer_clear_ranges_with_copy(cmdbuf, image, layout, &raw_color, range_count, ranges);
       return;
    }
 
-   VkClearColorValue color = adjust_clear_color(pdev, image->vk.format, col);
+   VkClearColorValue color = adjust_clear_color(pdev, image->vk.format, &raw_color);
    float clear_vals[4];
-
-   enum pipe_format pfmt = vk_format_to_pipe_format(image->vk.format);
    D3D12_BARRIER_LAYOUT restore_layout = D3D12_BARRIER_LAYOUT_COMMON;
 
-   if (util_format_is_pure_sint(pfmt)) {
-      for (uint32_t c = 0; c < ARRAY_SIZE(clear_vals); c++) {
-         clear_vals[c] = color.int32[c];
-         if (color.int32[c] != (int32_t)clear_vals[c]) {
-            dzn_cmd_buffer_clear_ranges_with_copy(cmdbuf, image, layout, col, range_count, ranges);
-            return;
-         }
-      }
-   } else if (util_format_is_pure_uint(pfmt)) {
-      for (uint32_t c = 0; c < ARRAY_SIZE(clear_vals); c++) {
-         clear_vals[c] = color.uint32[c];
-         if (color.uint32[c] != (uint32_t)clear_vals[c]) {
-            dzn_cmd_buffer_clear_ranges_with_copy(cmdbuf, image, layout, col, range_count, ranges);
-            return;
-         }
-      }
-   } else {
-      memcpy(clear_vals, color.float32, sizeof(clear_vals));
+   if (!dzn_clear_color_to_float(pfmt, &color, clear_vals)) {
+      dzn_cmd_buffer_clear_ranges_with_copy(cmdbuf, image, layout, &raw_color, range_count, ranges);
+      return;
    }
 
    for (uint32_t r = 0; r < range_count; r++) {
@@ -3199,6 +3238,15 @@ dzn_cmd_buffer_update_pipeline(struct dzn_cmd_buffer *cmdbuf, uint32_t bindpoint
          /* Changing root signature always requires re-binding descriptor heaps */
          cmdbuf->state.bindpoint[bindpoint].dirty |= DZN_CMD_BINDPOINT_DIRTY_HEAPS;
 
+         struct dzn_cmd_buffer_push_constant_state *pc =
+            bindpoint == VK_PIPELINE_BIND_POINT_GRAPHICS ?
+            &cmdbuf->state.push_constant.gfx : &cmdbuf->state.push_constant.compute;
+         uint32_t valid_end = MIN2(pc->valid_end, pipeline->root.push_constant_size);
+         if (valid_end > 0) {
+            pc->offset = 0;
+            pc->end = valid_end;
+         }
+
          if (device->bindless) {
             /* Note: The D3D12 spec for descriptor heap indexing requires that the descriptor heaps
              * are bound *before* the root signature. */
@@ -3242,6 +3290,14 @@ dzn_cmd_buffer_update_pipeline(struct dzn_cmd_buffer *cmdbuf, uint32_t bindpoint
    if (old_pipeline_state != new_pipeline_state) {
       ID3D12GraphicsCommandList1_SetPipelineState(cmdbuf->cmdlist, pipeline->state);
       cmdbuf->state.pipeline = pipeline;
+      if (bindpoint == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+         struct dzn_physical_device *pdev =
+            container_of(device->vk.physical, struct dzn_physical_device, vk);
+         const struct dzn_graphics_pipeline *gfx =
+            (const struct dzn_graphics_pipeline *)pipeline;
+         if (pdev->options16.DynamicDepthBiasSupported && gfx->zsa.dynamic_depth_bias)
+            cmdbuf->state.dirty |= DZN_CMD_DIRTY_DEPTH_BIAS;
+      }
    }
 
    /* Deferring this until after the pipeline has been set due to an NVIDIA driver bug
@@ -3257,8 +3313,8 @@ dzn_cmd_buffer_update_heaps(struct dzn_cmd_buffer *cmdbuf, uint32_t bindpoint)
    struct dzn_descriptor_state *desc_state =
       &cmdbuf->state.bindpoint[bindpoint].desc_state;
    struct dzn_descriptor_heap *new_heaps[NUM_POOL_TYPES] = {
-      desc_state->heaps[D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV],
-      desc_state->heaps[D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER]
+      cmdbuf->state.heaps[D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV],
+      cmdbuf->state.heaps[D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER]
    };
    uint32_t new_heap_offsets[NUM_POOL_TYPES] = { 0 };
    bool update_root_desc_table[NUM_POOL_TYPES] = { 0 };
@@ -3353,6 +3409,17 @@ dzn_cmd_buffer_update_heaps(struct dzn_cmd_buffer *cmdbuf, uint32_t bindpoint)
 
       for (unsigned h = 0; h < ARRAY_SIZE(cmdbuf->state.heaps); h++)
          cmdbuf->state.heaps[h] = new_heaps[h];
+
+      if (!device->bindless) {
+         /* Changing descriptor heaps invalidates root descriptor tables on
+          * both graphics and compute bindpoints in D3D12. */
+         uint32_t other_bindpoint =
+            bindpoint == VK_PIPELINE_BIND_POINT_GRAPHICS ?
+            VK_PIPELINE_BIND_POINT_COMPUTE : VK_PIPELINE_BIND_POINT_GRAPHICS;
+         cmdbuf->state.bindpoint[other_bindpoint].dirty |=
+            DZN_CMD_BINDPOINT_DIRTY_DESC_SETS |
+            DZN_CMD_BINDPOINT_DIRTY_DYNAMIC_BUFFERS;
+      }
    }
 
    if (!device->bindless) {
@@ -3523,18 +3590,25 @@ dzn_cmd_buffer_update_ibview(struct dzn_cmd_buffer *cmdbuf)
 static void
 dzn_cmd_buffer_update_push_constants(struct dzn_cmd_buffer *cmdbuf, uint32_t bindpoint)
 {
+   const struct dzn_pipeline *pipeline = cmdbuf->state.bindpoint[bindpoint].pipeline;
+   if (!pipeline->root.push_constant_size)
+      return;
+
    struct dzn_cmd_buffer_push_constant_state *state =
       bindpoint == VK_PIPELINE_BIND_POINT_GRAPHICS ?
       &cmdbuf->state.push_constant.gfx : &cmdbuf->state.push_constant.compute;
 
    uint32_t offset = state->offset / 4;
-   uint32_t end = align(state->end, 4) / 4;
-   uint32_t count = end - offset;
-
-   if (!count)
+   uint32_t end = align(state->end, 4);
+   end = MIN2(end, pipeline->root.push_constant_size) / 4;
+   if (offset >= end) {
+      state->offset = 0;
+      state->end = 0;
       return;
+   }
 
-   uint32_t slot = cmdbuf->state.pipeline->root.push_constant_cbv_param_idx;
+   uint32_t count = end - offset;
+   uint32_t slot = pipeline->root.push_constant_cbv_param_idx;
    uint32_t *vals = state->values + offset;
 
    if (bindpoint == VK_PIPELINE_BIND_POINT_GRAPHICS)
@@ -3590,7 +3664,10 @@ dzn_cmd_buffer_update_depth_bounds(struct dzn_cmd_buffer *cmdbuf)
 static void
 dzn_cmd_buffer_update_depth_bias(struct dzn_cmd_buffer *cmdbuf)
 {
-   if (cmdbuf->state.dirty & DZN_CMD_DIRTY_DEPTH_BIAS) {
+   const struct dzn_graphics_pipeline *gfx = (const struct dzn_graphics_pipeline *)
+      cmdbuf->state.bindpoint[VK_PIPELINE_BIND_POINT_GRAPHICS].pipeline;
+   if ((cmdbuf->state.dirty & DZN_CMD_DIRTY_DEPTH_BIAS) &&
+       gfx->zsa.dynamic_depth_bias) {
       assert(cmdbuf->cmdlist9);
       ID3D12GraphicsCommandList9_RSSetDepthBias(cmdbuf->cmdlist9,
                                                 cmdbuf->state.pipeline_variant.depth_bias.constant_factor,
@@ -5284,6 +5361,7 @@ dzn_CmdPushConstants(VkCommandBuffer commandBuffer, VkPipelineLayout layout,
       states[i]->offset =
          states[i]->end > 0 ? MIN2(states[i]->offset, offset) : offset;
       states[i]->end = MAX2(states[i]->end, offset + size);
+      states[i]->valid_end = MAX2(states[i]->valid_end, offset + size);
    }
 }
 
@@ -5725,6 +5803,9 @@ dzn_CmdResetQueryPool(VkCommandBuffer commandBuffer,
    if (!state)
       return;
 
+   if (!cmdbuf->enhanced_barriers)
+      dzn_cmd_buffer_flush_transition_barriers(cmdbuf, qpool->collect_buffer, 0, 1);
+
    uint32_t q_step = DZN_QUERY_REFS_SECTION_SIZE / sizeof(uint64_t);
 
    for (uint32_t q = 0; q < queryCount; q += q_step) {
@@ -5799,11 +5880,9 @@ dzn_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer,
 #undef ALL_STATS
 
    if (cmdbuf->enhanced_barriers) {
-      if (flags & VK_QUERY_RESULT_WAIT_BIT) {
-         dzn_cmd_buffer_buffer_barrier(cmdbuf, qpool->collect_buffer,
-                                       D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_COPY,
-                                       D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_COPY_SOURCE);
-      }
+      dzn_cmd_buffer_buffer_barrier(cmdbuf, qpool->collect_buffer,
+                                    D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_COPY,
+                                    D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_COPY_SOURCE);
    } else {
       dzn_cmd_buffer_queue_transition_barriers(cmdbuf, qpool->collect_buffer, 0, 1,
                                                D3D12_RESOURCE_STATE_COPY_DEST,
@@ -5852,7 +5931,11 @@ dzn_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer,
       }
    }
 
-   if (!cmdbuf->enhanced_barriers) {
+   if (cmdbuf->enhanced_barriers) {
+      dzn_cmd_buffer_buffer_barrier(cmdbuf, qpool->collect_buffer,
+                                    D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_COPY,
+                                    D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_COPY_DEST);
+   } else {
       dzn_cmd_buffer_queue_transition_barriers(cmdbuf, qpool->collect_buffer, 0, 1,
                                                D3D12_RESOURCE_STATE_COPY_SOURCE,
                                                D3D12_RESOURCE_STATE_COPY_DEST,

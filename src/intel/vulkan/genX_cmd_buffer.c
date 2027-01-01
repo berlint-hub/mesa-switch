@@ -514,6 +514,7 @@ genX(cmd_buffer_emit_bt_pool_base_address)(struct anv_cmd_buffer *cmd_buffer)
    trace_intel_end_btp(cmd_buffer->batch.trace, anv_address_physical(btp));
 
 #else /* GFX_VERx10 < 125 */
+   anv_cmd_buffer_ensure_valid_binding_mode(cmd_buffer);
    genX(cmd_buffer_emit_state_base_address)(cmd_buffer);
 #endif
 
@@ -2528,6 +2529,7 @@ genX(cmd_buffer_apply_pipe_flushes)(struct anv_cmd_buffer *cmd_buffer)
          }
       }
 #endif
+      cmd_buffer->state.rhwo_optimization_set = true;
       cmd_buffer->state.rhwo_optimization_enabled =
          cmd_buffer->state.pending_rhwo_optimization_enabled;
    }
@@ -3562,6 +3564,12 @@ genX(flush_binding_mode)(struct anv_cmd_buffer *cmd_buffer,
 
    cmd_buffer->state.current_binding_mode = cmd_buffer->state.pending_binding_mode;
 
+   /* Do the potential push constant data update. For this check the current
+    * binding mode of the bind point.
+    */
+   const bool binding_mode_changed =
+      bind_state->binding_mode != cmd_buffer->state.current_binding_mode;
+
    struct anv_push_constants *push = &bind_state->push_constants;
    bool updated = false;
 #define UPDATE_PUSH(field, value) do {                  \
@@ -3600,41 +3608,43 @@ genX(flush_binding_mode)(struct anv_cmd_buffer *cmd_buffer,
    }
 
    case ANV_SHADER_BINDING_MODE_BUFFER:
-      if (sba_emitted_changed ||
-          (active_stages & cmd_buffer->state.descriptor_buffers.offsets_dirty) != 0) {
-         for (uint32_t i = 0; i < bind_state->max_bound_descriptors; i++) {
-            update_descriptor_set_surface_state(cmd_buffer, bind_state, i);
+      if (!sba_emitted_changed &&
+          !binding_mode_changed &&
+          (active_stages & cmd_buffer->state.descriptor_buffers.offsets_dirty) == 0)
+         break;
 
-            UPDATE_PUSH(push->buffer.sets[i].surfaces_offset,
-                        compute_descriptor_set_surface_offset(cmd_buffer, bind_state, i));
-            UPDATE_PUSH(push->buffer.sets[i].samplers_offset,
-                        compute_descriptor_set_sampler_offset(cmd_buffer, bind_state, i));
-         }
+      for (uint32_t i = 0; i < bind_state->max_bound_descriptors; i++) {
+         update_descriptor_set_surface_state(cmd_buffer, bind_state, i);
+
+         UPDATE_PUSH(push->buffer.sets[i].surfaces_offset,
+                     compute_descriptor_set_surface_offset(cmd_buffer, bind_state, i));
+         UPDATE_PUSH(push->buffer.sets[i].samplers_offset,
+                     compute_descriptor_set_sampler_offset(cmd_buffer, bind_state, i));
+      }
 
 #if GFX_VERx10 < 125
-         struct anv_device *device = cmd_buffer->device;
-         if (cmd_buffer->state.descriptor_buffers.surfaces_buffer != -1) {
-            UPDATE_PUSH(push->buffer.surfaces_base_offset,
-                        ROUND_DOWN_TO(
-                           cmd_buffer->state.descriptor_buffers.address[
-                              cmd_buffer->state.descriptor_buffers.surfaces_buffer],
-                           4096) -
-                        anv_physical_device_get_dynamic_visible_pool_va(device->physical)->addr);
-         }
+      struct anv_device *device = cmd_buffer->device;
+      if (cmd_buffer->state.descriptor_buffers.surfaces_buffer != -1) {
+         UPDATE_PUSH(push->buffer.surfaces_base_offset,
+                     ROUND_DOWN_TO(
+                        cmd_buffer->state.descriptor_buffers.address[
+                           cmd_buffer->state.descriptor_buffers.surfaces_buffer],
+                        4096) -
+                     anv_physical_device_get_dynamic_visible_pool_va(device->physical)->addr);
+      }
 #endif
 
-         if (updated) {
-            cmd_buffer->state.push_constants_dirty |=
-               (cmd_buffer->state.descriptor_buffers.offsets_dirty & active_stages);
-            bind_state->push_constants_state = ANV_STATE_NULL;
-         }
-         cmd_buffer->state.descriptor_buffers.offsets_dirty &= ~active_stages;
+      if (updated) {
+         cmd_buffer->state.push_constants_dirty |= active_stages;
+         bind_state->push_constants_state = ANV_STATE_NULL;
       }
+      cmd_buffer->state.descriptor_buffers.offsets_dirty &= ~active_stages;
       break;
 
    case ANV_SHADER_BINDING_MODE_LEGACY:
    case ANV_SHADER_BINDING_MODE_LEGACY_INDIRECT: {
       if (!sba_emitted_changed &&
+          !binding_mode_changed &&
           cmd_buffer->state.descriptors_dirty == 0 &&
           cmd_buffer->state.push_descriptors_dirty == 0)
          break;
@@ -3655,7 +3665,10 @@ genX(flush_binding_mode)(struct anv_cmd_buffer *cmd_buffer,
          UPDATE_PUSH(push->legacy.sets[i].samplers_offset,
                      anv_address_physical(set->desc_sampler_addr) -
                      anv_physical_device_get_dynamic_state_pool_va(cmd_buffer->device->physical)->addr);
-         for (uint32_t j = 0; j < set->layout->vk.dynamic_descriptor_count; j++) {
+         for (uint32_t j = 0;
+              j < set->layout->vk.dynamic_descriptor_count &&
+              (dyn_set_offset + j) < ARRAY_SIZE(push->legacy.dynamic_offsets);
+              j++) {
             UPDATE_PUSH(push->legacy.dynamic_offsets[dyn_set_offset + j],
                         bind_state->dynamic_offsets[i].offsets[j]);
          }
@@ -3663,8 +3676,7 @@ genX(flush_binding_mode)(struct anv_cmd_buffer *cmd_buffer,
       }
 
       if (updated) {
-         cmd_buffer->state.push_constants_dirty |=
-            (cmd_buffer->state.descriptor_buffers.offsets_dirty & active_stages);
+         cmd_buffer->state.push_constants_dirty |= active_stages;
          bind_state->push_constants_state = ANV_STATE_NULL;
       }
       break;
@@ -3673,6 +3685,8 @@ genX(flush_binding_mode)(struct anv_cmd_buffer *cmd_buffer,
    default:
       UNREACHABLE("invalid binding mode");
    }
+
+   bind_state->binding_mode = cmd_buffer->state.current_binding_mode;
 }
 
 void
@@ -4078,6 +4092,19 @@ genX(BeginCommandBuffer)(
    if (cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY)
       cmd_buffer->state.gfx.viewport_set = true;
 
+   /* When we only have legacy descriptor enabled, this is our only mode so
+    * start the command buffer in that mode to avoid any STATE_BASE_ADDRESS
+    * emission.
+    */
+   if (!cmd_buffer->device->vk.enabled_extensions.EXT_descriptor_heap &&
+       !cmd_buffer->device->vk.enabled_extensions.EXT_descriptor_buffer) {
+      cmd_buffer->state.current_binding_mode =
+         cmd_buffer->state.pending_binding_mode =
+         cmd_buffer->device->physical->indirect_descriptors ?
+         ANV_SHADER_BINDING_MODE_LEGACY_INDIRECT :
+         ANV_SHADER_BINDING_MODE_LEGACY;
+   }
+
    trace_intel_begin_cmd_buffer(&cmd_buffer->trace);
 
    if (anv_cmd_buffer_is_video_queue(cmd_buffer) ||
@@ -4102,16 +4129,12 @@ genX(BeginCommandBuffer)(
       genX(cmd_buffer_set_protected_memory)(cmd_buffer, true);
 #endif
 
-   anv_cmd_buffer_ensure_valid_binding_mode(cmd_buffer);
    if (GFX_VERx10 < 350 || !device->physical->uses_efficient_64bit) {
-      if (device->vk.enabled_extensions.EXT_descriptor_buffer) {
+      anv_cmd_buffer_ensure_valid_binding_mode(cmd_buffer);
+      if (cmd_buffer->state.pending_binding_mode !=
+          cmd_buffer->state.current_binding_mode)
          genX(cmd_buffer_emit_state_base_address)(cmd_buffer);
-      } else {
-         cmd_buffer->state.current_binding_mode =
-            cmd_buffer->state.pending_binding_mode =
-            ANV_SHADER_BINDING_MODE_LEGACY;
-         genX(cmd_buffer_emit_bt_pool_base_address)(cmd_buffer);
-      }
+      genX(cmd_buffer_emit_bt_pool_base_address)(cmd_buffer);
    }
 
    /* Invalidate the aux table in every primary command buffer. This ensures
@@ -4496,6 +4519,15 @@ genX(CmdExecuteCommands)(
                                 "query clear flush prior to secondary buffer");
    }
 
+   /* Indirect loading in secondary might need a CS stall here */
+   if (container->state.mi_indirect_data_needs_cs_stall) {
+      anv_add_pending_pipe_bits(container,
+                                VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+                                VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+                                ANV_PIPE_CS_STALL_BIT,
+                                "MI commands load indirect data prior to secondary buffer");
+   }
+
    /* Ensure we're in a regular drawing cache mode (assumption for all
     * secondary).
     */
@@ -4621,6 +4653,12 @@ genX(CmdExecuteCommands)(
             secondary->state.gfx.hiz_planes_disabled;
       }
 
+      if (secondary->state.rhwo_optimization_set) {
+         container->state.rhwo_optimization_enabled =
+            container->state.pending_rhwo_optimization_enabled =
+            secondary->state.rhwo_optimization_enabled;
+      }
+
       container->state.gfx.viewport_set |= secondary->state.gfx.viewport_set;
 
       /* Copy the mode of the secondary if set, at the next draw if things
@@ -4632,7 +4670,9 @@ genX(CmdExecuteCommands)(
             secondary->state.gfx.indirect_data_stride;
       }
 
-      binding_mode = secondary->state.current_binding_mode;
+      /* If it's unknown STATE_BASE_ADDRESS was not emitted, so ignore. */
+      if (secondary->state.current_binding_mode != ANV_SHADER_BINDING_MODE_UNKNOWN)
+         binding_mode = secondary->state.current_binding_mode;
 
       /* Set the current pipeline state to the secondary's state if it did
        * program the PIPELINE_SELECT instruction. */
@@ -4640,6 +4680,12 @@ genX(CmdExecuteCommands)(
          container->state.current_pipeline = secondary->state.current_pipeline;
          container->state.current_pipeline_systolic =
             secondary->state.current_pipeline_systolic;
+      }
+
+      if (secondary->state.current_binding_mode != ANV_SHADER_BINDING_MODE_UNKNOWN) {
+         container->state.current_binding_mode =
+            container->state.pending_binding_mode =
+            secondary->state.current_binding_mode;
       }
 
       /* Update container btp address from secondary cmdbuf. */
@@ -4662,6 +4708,15 @@ genX(CmdExecuteCommands)(
       BITSET_OR(container->state.gfx.dyn_state.emit_dirty,
                 container->state.gfx.dyn_state.emit_dirty,
                 secondary->state.gfx.dyn_state.emitted);
+
+      container->state.gfx.dirty |= secondary->state.gfx.emitted;
+      container->state.gfx.vb_dirty |= secondary->state.gfx.vb_emitted;
+
+      if (secondary->state.compute.cfe_state_emitted)
+         container->state.compute.scratch_size = secondary->state.compute.scratch_size;
+
+      if (secondary->state.compute.shader)
+         container->state.compute.pipeline_dirty = true;
    }
 
    /* The secondary isn't counted in our VF cache tracking so we need to
@@ -4705,23 +4760,20 @@ genX(CmdExecuteCommands)(
        * address.  We need to re-emit state base address for the container after
        * all of the secondaries are done.
        */
-      if (container->device->vk.enabled_extensions.EXT_descriptor_buffer) {
-#if GFX_VERx10 >= 125
-         /* If the last secondary had a different mode, reemit the last pending
-          * mode. Otherwise, we can do a lighter binding table pool update.
-          */
-         if (binding_mode != container->state.current_binding_mode) {
-            container->state.current_binding_mode = binding_mode;
-            genX(cmd_buffer_emit_state_base_address)(container);
-         } else {
-            genX(cmd_buffer_emit_bt_pool_base_address)(container);
-         }
-#else
-         genX(cmd_buffer_emit_state_base_address)(container);
-#endif
-      } else {
-         genX(cmd_buffer_emit_bt_pool_base_address)(container);
+      if (binding_mode != container->state.current_binding_mode)
+         container->state.current_binding_mode = binding_mode;
+      /* If the mode from the last secondary is buffer or heap, also dirty the
+       * buffers. This is especially important for pre-LSC platforms where
+       * changing the buffer while staying in the same mode will trigger a
+       * STATE_BASE_ADDRESS emission.
+       */
+      if (binding_mode == ANV_SHADER_BINDING_MODE_BUFFER ||
+          binding_mode == ANV_SHADER_BINDING_MODE_HEAP) {
+         container->state.descriptor_buffers.dirty =
+            container->state.descriptor_heap.dirty = true;
       }
+
+      genX(cmd_buffer_emit_bt_pool_base_address)(container);
    }
 
    /* Copy of utrace timestamp buffers from secondary into container */
@@ -5417,6 +5469,8 @@ cmd_buffer_accumulate_barrier_bits(struct anv_cmd_buffer *cmd_buffer,
     */
    VkAccessFlags2 src_flags = 0;
    VkAccessFlags2 dst_flags = 0;
+   VkAccessFlags2 expanded_src_flags = 0;
+   VkAccessFlags2 expanded_dst_flags = 0;
 
    VkAccessFlags3KHR src_flags3 = 0;
    VkAccessFlags3KHR dst_flags3 = 0;
@@ -5444,8 +5498,18 @@ cmd_buffer_accumulate_barrier_bits(struct anv_cmd_buffer *cmd_buffer,
             dst_flags3 |= barrier3->dstAccessMask3;
          }
 
+         VkAccessFlags2 expanded_src_access =
+            vk_expand_src_access_flags2(mem_barrier->srcStageMask,
+                                        mem_barrier->srcAccessMask);
+         VkAccessFlags2 expanded_dst_access =
+            vk_expand_dst_access_flags2(mem_barrier->dstStageMask,
+                                        mem_barrier->dstAccessMask);
+
          src_flags |= mem_barrier->srcAccessMask;
          dst_flags |= mem_barrier->dstAccessMask;
+
+         expanded_src_flags |= expanded_src_access;
+         expanded_dst_flags |= expanded_dst_access;
 
          src_stages |= mem_barrier->srcStageMask;
          dst_stages |= mem_barrier->dstStageMask;
@@ -5454,7 +5518,7 @@ cmd_buffer_accumulate_barrier_bits(struct anv_cmd_buffer *cmd_buffer,
           * command (including queries).
           */
          if (stage_is_shader(mem_barrier->srcStageMask) &&
-             mask_is_shader_write(mem_barrier->srcAccessMask,
+             mask_is_shader_write(expanded_src_access,
                                   barrier3 ? barrier3->srcAccessMask3 : 0) &&
              stage_is_transfer(mem_barrier->dstStageMask)) {
             cmd_buffer->state.queries.buffer_write_bits |=
@@ -5462,7 +5526,7 @@ cmd_buffer_accumulate_barrier_bits(struct anv_cmd_buffer *cmd_buffer,
          }
 
          if (stage_is_transfer(mem_barrier->srcStageMask) &&
-             mask_is_transfer_write(mem_barrier->srcAccessMask) &&
+             mask_is_transfer_write(expanded_src_access) &&
              cmd_buffer_has_pending_copy_query(cmd_buffer))
             flush_query_copies = true;
 
@@ -5470,7 +5534,7 @@ cmd_buffer_accumulate_barrier_bits(struct anv_cmd_buffer *cmd_buffer,
          /* There's no way of knowing if this memory barrier is related to
           * sparse buffers! This is pretty horrible.
           */
-         if (mask_is_write(src_flags,
+         if (mask_is_write(expanded_src_access,
                            barrier3 ? barrier3->srcAccessMask3 : 0) &&
              p_atomic_read(&device->num_sparse_resources) > 0)
             apply_sparse_flushes = true;
@@ -5489,8 +5553,18 @@ cmd_buffer_accumulate_barrier_bits(struct anv_cmd_buffer *cmd_buffer,
             dst_flags3 |= barrier3->dstAccessMask3;
          }
 
+         VkAccessFlags2 expanded_src_access =
+            vk_expand_src_access_flags2(buf_barrier->srcStageMask,
+                                        buf_barrier->srcAccessMask);
+         VkAccessFlags2 expanded_dst_access =
+            vk_expand_dst_access_flags2(buf_barrier->dstStageMask,
+                                        buf_barrier->dstAccessMask);
+
          src_flags |= buf_barrier->srcAccessMask;
          dst_flags |= buf_barrier->dstAccessMask;
+
+         expanded_src_flags |= expanded_src_access;
+         expanded_dst_flags |= expanded_dst_access;
 
          src_stages |= buf_barrier->srcStageMask;
          dst_stages |= buf_barrier->dstStageMask;
@@ -5499,7 +5573,7 @@ cmd_buffer_accumulate_barrier_bits(struct anv_cmd_buffer *cmd_buffer,
           * command (including queries).
           */
          if (stage_is_shader(buf_barrier->srcStageMask) &&
-             mask_is_shader_write(buf_barrier->srcAccessMask,
+             mask_is_shader_write(expanded_src_access,
                                   barrier3 ? barrier3->srcAccessMask3 : 0) &&
              stage_is_transfer(buf_barrier->dstStageMask)) {
             cmd_buffer->state.queries.buffer_write_bits |=
@@ -5507,7 +5581,7 @@ cmd_buffer_accumulate_barrier_bits(struct anv_cmd_buffer *cmd_buffer,
          }
 
          if (stage_is_transfer(buf_barrier->srcStageMask) &&
-             mask_is_transfer_write(buf_barrier->srcAccessMask) &&
+             mask_is_transfer_write(expanded_src_access) &&
              cmd_buffer_has_pending_copy_query(cmd_buffer))
             flush_query_copies = true;
 
@@ -5515,7 +5589,7 @@ cmd_buffer_accumulate_barrier_bits(struct anv_cmd_buffer *cmd_buffer,
          ANV_FROM_HANDLE(anv_buffer, buffer, buf_barrier->buffer);
 
          if (anv_buffer_is_sparse(buffer) &&
-             mask_is_write(src_flags, barrier3 ? barrier3->srcAccessMask3 : 0))
+             mask_is_write(expanded_src_access, barrier3 ? barrier3->srcAccessMask3 : 0))
             apply_sparse_flushes = true;
 #endif
       }
@@ -5532,8 +5606,18 @@ cmd_buffer_accumulate_barrier_bits(struct anv_cmd_buffer *cmd_buffer,
             dst_flags3 |= barrier3->dstAccessMask3;
          }
 
+         VkAccessFlags2 expanded_src_access =
+            vk_expand_src_access_flags2(img_barrier->srcStageMask,
+                                        img_barrier->srcAccessMask);
+         VkAccessFlags2 expanded_dst_access =
+            vk_expand_dst_access_flags2(img_barrier->dstStageMask,
+                                        img_barrier->dstAccessMask);
+
          src_flags |= img_barrier->srcAccessMask;
          dst_flags |= img_barrier->dstAccessMask;
+
+         expanded_src_flags |= expanded_src_access;
+         expanded_dst_flags |= expanded_dst_access;
 
          src_stages |= img_barrier->srcStageMask;
          dst_stages |= img_barrier->dstStageMask;
@@ -5681,8 +5765,18 @@ cmd_buffer_accumulate_barrier_bits(struct anv_cmd_buffer *cmd_buffer,
             dst_flags3 |= barrier3->dstAccessMask3;
          }
 
+         VkAccessFlags2 expanded_src_access =
+            vk_expand_src_access_flags2(mem_barrier->srcStageMask,
+                                        mem_barrier->srcAccessMask);
+         VkAccessFlags2 expanded_dst_access =
+            vk_expand_dst_access_flags2(mem_barrier->dstStageMask,
+                                        mem_barrier->dstAccessMask);
+
          src_flags |= mem_barrier->srcAccessMask;
          dst_flags |= mem_barrier->dstAccessMask;
+
+         expanded_src_flags |= expanded_src_access;
+         expanded_dst_flags |= expanded_dst_access;
 
          src_stages |= mem_barrier->srcStageMask;
          dst_stages |= mem_barrier->dstStageMask;
@@ -5691,7 +5785,7 @@ cmd_buffer_accumulate_barrier_bits(struct anv_cmd_buffer *cmd_buffer,
           * command (including queries).
           */
          if (stage_is_shader(mem_barrier->srcStageMask) &&
-             mask_is_shader_write(mem_barrier->srcAccessMask,
+             mask_is_shader_write(expanded_src_access,
                                   barrier3 ? barrier3->srcAccessMask3 : 0) &&
              stage_is_transfer(mem_barrier->dstStageMask)) {
             cmd_buffer->state.queries.buffer_write_bits |=
@@ -5699,7 +5793,7 @@ cmd_buffer_accumulate_barrier_bits(struct anv_cmd_buffer *cmd_buffer,
          }
 
          if (stage_is_transfer(mem_barrier->srcStageMask) &&
-             mask_is_transfer_write(mem_barrier->srcAccessMask) &&
+             mask_is_transfer_write(expanded_src_access) &&
              cmd_buffer_has_pending_copy_query(cmd_buffer))
             flush_query_copies = true;
 
@@ -5707,7 +5801,7 @@ cmd_buffer_accumulate_barrier_bits(struct anv_cmd_buffer *cmd_buffer,
          /* There's no way of knowing if this memory barrier is related to
           * sparse buffers! This is pretty horrible.
           */
-         if (mask_is_write(src_flags,
+         if (mask_is_write(expanded_src_flags,
                            barrier3 ? barrier3->srcAccessMask3 : 0) &&
              p_atomic_read(&device->num_sparse_resources) > 0)
             apply_sparse_flushes = true;
@@ -5718,9 +5812,21 @@ cmd_buffer_accumulate_barrier_bits(struct anv_cmd_buffer *cmd_buffer,
    src_stages = vk_expand_src_stage_flags2(src_stages);
    dst_stages = vk_expand_dst_stage_flags2(dst_stages);
 
+   /* Ignore implicit DGC flags if requested (avoid L3 flush for CS command
+    * reads)
+    */
+   if (cmd_buffer->device->physical->drirc.perf.ignore_implicit_dgc_access_mask) {
+      if (!(src_flags & VK_ACCESS_2_COMMAND_PREPROCESS_WRITE_BIT_EXT) &&
+          (expanded_src_flags & VK_ACCESS_2_COMMAND_PREPROCESS_WRITE_BIT_EXT))
+         expanded_src_flags &= ~VK_ACCESS_2_COMMAND_PREPROCESS_WRITE_BIT_EXT;
+      if (!(dst_flags & VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT) &&
+          (expanded_dst_flags & VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT))
+         expanded_dst_flags &= ~VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT;
+   }
+
    enum anv_pipe_bits bits =
-      anv_pipe_flush_bits_for_access_flags(cmd_buffer, src_flags, src_flags3) |
-      anv_pipe_invalidate_bits_for_access_flags(cmd_buffer, dst_flags, dst_flags3);
+      anv_pipe_flush_bits_for_access_flags(cmd_buffer, expanded_src_flags, src_flags3) |
+      anv_pipe_invalidate_bits_for_access_flags(cmd_buffer, expanded_dst_flags, dst_flags3);
 
    /* Copies from query pools are executed with a shader writing through the
     * dataport.
@@ -5759,7 +5865,7 @@ cmd_buffer_accumulate_barrier_bits(struct anv_cmd_buffer *cmd_buffer,
                ANV_PIPE_HDC_PIPELINE_FLUSH_BIT : ANV_PIPE_DATA_CACHE_FLUSH_BIT);
    }
 
-   if (dst_flags & VK_ACCESS_INDIRECT_COMMAND_READ_BIT) {
+   if (expanded_dst_flags & VK_ACCESS_INDIRECT_COMMAND_READ_BIT) {
       genX(cmd_buffer_flush_generated_draws)(cmd_buffer);
 #if GFX_VER >= 20
       cmd_buffer->state.mi_indirect_data_needs_cs_stall = true;
@@ -6143,7 +6249,7 @@ void
 genX(cmd_buffer_set_binding_for_gfx8_vb_flush)(struct anv_cmd_buffer *cmd_buffer,
                                                int vb_index,
                                                struct anv_address vb_address,
-                                               uint32_t vb_size)
+                                               uint64_t vb_size)
 {
    if (GFX_VER > 9)
       return;
@@ -7015,6 +7121,37 @@ void genX(CmdBeginRendering)(
    /****** We can now start emitting code to begin the render pass ******/
 
    gfx->dirty |= ANV_CMD_DIRTY_RENDER_TARGETS;
+
+   /* The Vulkan spec says about vkCmdSetRenderingAttachmentLocations() that :
+    *
+    *   "Until this command is called, mappings in the command buffer state
+    *    are treated as each color attachment specified in vkCmdBeginRendering
+    *    having a location equal to its index in
+    *    VkRenderingInfo::pColorAttachments. This state is reset whenever
+    *    vkCmdBeginRendering is called."
+    *
+    * Similarly for vkCmdSetRenderingInputAttachmentIndicesKHR() :
+    *
+    *   "Until this command is called, mappings in the command buffer state
+    *    are treated as each color attachment specified in vkCmdBeginRendering
+    *    mapping to subpass inputs with a InputAttachmentIndex equal to its
+    *    index in VkRenderingInfo::pColorAttachments, and depth/stencil
+    *    attachments mapping to input attachments without these decorations.
+    *    This state is reset whenever vkCmdBeginRendering is called."
+    *
+    * Reset both here.
+    */
+   vk_cmd_set_rendering_attachment_locations(
+      &cmd_buffer->vk, &(VkRenderingAttachmentLocationInfoKHR) {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO_KHR,
+         .colorAttachmentCount = MAX_RTS,
+      });
+   vk_common_CmdSetRenderingInputAttachmentIndicesKHR(
+      commandBuffer,
+      &(VkRenderingInputAttachmentIndexInfoKHR) {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INPUT_ATTACHMENT_INDEX_INFO_KHR,
+         .colorAttachmentCount = pRenderingInfo->colorAttachmentCount,
+      });
 
    /* It is possible to start a render pass with an old pipeline.  Because the
     * render pass and subpass index are both baked into the pipeline, this is

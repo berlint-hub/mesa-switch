@@ -95,6 +95,7 @@ struct ttn_compile {
    bool cap_position_is_sysval;
    bool cap_point_is_sysval;
    bool cap_samplers_as_deref;
+   bool cap_images_as_deref;
    bool cap_integers;
    bool cap_tg4_component_in_swizzle;
 };
@@ -1269,13 +1270,17 @@ ttn_tex(struct ttn_compile *c, nir_def **src)
    }
 
    if (tgsi_inst->Instruction.Opcode == TGSI_OPCODE_TXD) {
-      instr->src[src_number] =
-         nir_tex_src_for_ssa(nir_tex_src_ddx,
-               nir_trim_vector(b, src[1], nir_tex_instr_src_size(instr, src_number)));
+      instr->src[src_number].src_type = nir_tex_src_ddx;
+      instr->src[src_number].src =
+         nir_src_for_ssa(nir_trim_vector(b, src[1],
+                                         nir_tex_instr_src_size(instr,
+                                                                src_number)));
       src_number++;
-      instr->src[src_number] =
-         nir_tex_src_for_ssa(nir_tex_src_ddy,
-               nir_trim_vector(b, src[2], nir_tex_instr_src_size(instr, src_number)));
+      instr->src[src_number].src_type = nir_tex_src_ddy;
+      instr->src[src_number].src =
+         nir_src_for_ssa(nir_trim_vector(b, src[2],
+                                         nir_tex_instr_src_size(instr,
+                                                                src_number)));
       src_number++;
    }
 
@@ -1318,8 +1323,9 @@ ttn_tex(struct ttn_compile *c, nir_def **src)
       src.swizzle[2] = tex_offset->SwizzleZ;
       src.swizzle[3] = TGSI_SWIZZLE_W;
 
-      instr->src[src_number] = nir_tex_src_for_ssa(nir_tex_src_offset,
-                                                   nir_mov_alu(b, src, nir_tex_instr_src_size(instr, src_number)));
+      instr->src[src_number].src_type = nir_tex_src_offset;
+      instr->src[src_number].src = nir_src_for_ssa(
+         nir_mov_alu(b, src, nir_tex_instr_src_size(instr, src_number)));
       src_number++;
    }
 
@@ -1491,10 +1497,12 @@ ttn_mem(struct ttn_compile *c, nir_def **src)
 
       switch (tgsi_inst->Instruction.Opcode) {
       case TGSI_OPCODE_LOAD:
-         op = nir_intrinsic_image_deref_load;
+         op = c->cap_images_as_deref ? nir_intrinsic_image_deref_load :
+                                       nir_intrinsic_image_load;
          break;
       case TGSI_OPCODE_STORE:
-         op = nir_intrinsic_image_deref_store;
+         op = c->cap_images_as_deref ? nir_intrinsic_image_deref_store :
+                                       nir_intrinsic_image_store;
          break;
       default:
          UNREACHABLE("unexpected file opcode");
@@ -1502,10 +1510,12 @@ ttn_mem(struct ttn_compile *c, nir_def **src)
 
       instr = nir_intrinsic_instr_create(b->shader, op);
 
-      /* Set the image variable dereference. */
       enum glsl_sampler_dim dim;
       bool is_array;
       get_texture_info(tgsi_inst->Memory.Texture, &dim, NULL, &is_array);
+
+      nir_intrinsic_set_image_dim(instr, dim);
+      nir_intrinsic_set_image_array(instr, is_array);
 
       enum glsl_base_type base_type = get_image_base_type(tgsi_inst);
       enum gl_access_qualifier access = get_mem_qualifier(tgsi_inst);
@@ -1514,16 +1524,34 @@ ttn_mem(struct ttn_compile *c, nir_def **src)
          get_image_var(c, resource_index,
                        dim, is_array, base_type, access,
                        tgsi_inst->Memory.Format);
-      nir_deref_instr *image_deref = nir_build_deref_var(b, image);
-      const struct glsl_type *type = image_deref->type;
 
-      nir_intrinsic_set_access(instr, image_deref->var->data.access);
+      nir_intrinsic_set_access(instr, image->data.access);
+      nir_intrinsic_set_format(instr, tgsi_inst->Memory.Format);
 
-      instr->src[0] = nir_src_for_ssa(&image_deref->def);
+      if (tgsi_inst->Memory.Format != PIPE_FORMAT_NONE) {
+         nir_alu_type
+            nir_base_type = nir_get_nir_type_for_glsl_base_type(base_type);
+         if (tgsi_inst->Instruction.Opcode == TGSI_OPCODE_STORE)
+            nir_intrinsic_set_src_type(instr, nir_base_type);
+         else
+            nir_intrinsic_set_dest_type(instr, nir_base_type);
+      }
+
+      if (c->cap_images_as_deref) {
+         nir_deref_instr *image_deref = nir_build_deref_var(b, image);
+         instr->src[0] = nir_src_for_ssa(&image_deref->def);
+      } else {
+         if (b->shader->options->lower_image_offset_to_range_base) {
+            nir_intrinsic_set_range_base(instr, resource_index);
+            instr->src[0] = nir_src_for_ssa(nir_imm_int(b, 0));
+         } else {
+            instr->src[0] = nir_src_for_ssa(nir_imm_int(b, resource_index));
+         }
+      }
       instr->src[1] = nir_src_for_ssa(src[addr_src_index]);
 
       /* Set the sample argument, which is undefined for single-sample images. */
-      if (glsl_get_sampler_dim(type) == GLSL_SAMPLER_DIM_MS) {
+      if (glsl_get_sampler_dim(image->type) == GLSL_SAMPLER_DIM_MS) {
          instr->src[2] = nir_src_for_ssa(ttn_channel(b, src[addr_src_index], W));
       } else {
          instr->src[2] = nir_src_for_ssa(nir_undef(b, 1, 32));
@@ -2112,6 +2140,7 @@ ttn_read_pipe_caps(struct ttn_compile *c,
                    struct pipe_screen *screen)
 {
    c->cap_samplers_as_deref = screen->caps.nir_samplers_as_deref;
+   c->cap_images_as_deref = screen->caps.nir_images_as_deref;
    c->cap_face_is_sysval = screen->caps.fs_face_is_integer_sysval;
    c->cap_position_is_sysval = screen->caps.fs_position_is_sysval;
    c->cap_point_is_sysval = screen->caps.fs_point_is_sysval;

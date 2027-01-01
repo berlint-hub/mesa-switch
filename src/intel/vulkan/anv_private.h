@@ -3150,7 +3150,7 @@ VkResult anv_device_unmap_bo(struct anv_device *device,
                              void *map, size_t map_size,
                              bool replace);
 VkResult anv_device_import_bo_from_host_ptr(struct anv_device *device,
-                                            void *host_ptr, uint32_t size,
+                                            void *host_ptr, uint64_t size,
                                             enum anv_bo_alloc_flags alloc_flags,
                                             uint64_t client_address,
                                             struct anv_bo **bo_out);
@@ -4434,7 +4434,7 @@ static inline bool
 anv_gfx8_9_vb_cache_range_needs_workaround(struct anv_vb_cache_range *bound,
                                            struct anv_vb_cache_range *dirty,
                                            struct anv_address vb_address,
-                                           uint32_t vb_size)
+                                           uint64_t vb_size)
 {
    if (vb_size == 0) {
       bound->start = 0;
@@ -4616,7 +4616,9 @@ struct anv_cmd_graphics_state {
 
 
    anv_cmd_dirty_mask_t dirty;
+   anv_cmd_dirty_mask_t emitted;
    uint32_t vb_dirty;
+   uint32_t vb_emitted;
 
    struct anv_vb_cache_range ib_bound_range;
    struct anv_vb_cache_range ib_dirty_range;
@@ -4704,6 +4706,7 @@ struct anv_cmd_compute_state {
    bool pipeline_dirty;
 
    uint32_t scratch_size;
+   bool cfe_state_emitted;
 
    uint8_t pixel_async_compute_thread_limit;
    uint8_t z_pass_async_compute_thread_limit;
@@ -4887,6 +4890,11 @@ struct anv_cmd_state {
     * to genX(cmd_buffer_update_color_aux_op).
     */
    enum anv_color_aux_op_class                  color_aux_op;
+
+   /**
+    * Whether RHWO optimization is set (on or off for Wa_1508744258 and Wa_14024015672).
+    */
+   bool                                         rhwo_optimization_set;
 
    /**
     * Whether RHWO optimization is enabled (Wa_1508744258 and Wa_14024015672).
@@ -5194,6 +5202,8 @@ anv_cmd_buffer_ensure_valid_binding_mode(struct anv_cmd_buffer *cmd_buffer)
       ANV_SHADER_BINDING_MODE_HEAP :
       cmd_buffer->device->vk.enabled_extensions.EXT_descriptor_buffer ?
       ANV_SHADER_BINDING_MODE_BUFFER :
+      cmd_buffer->device->physical->indirect_descriptors ?
+      ANV_SHADER_BINDING_MODE_LEGACY_INDIRECT :
       ANV_SHADER_BINDING_MODE_LEGACY;
 }
 

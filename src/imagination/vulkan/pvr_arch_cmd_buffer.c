@@ -10123,6 +10123,11 @@ void PVR_PER_ARCH(CmdNextSubpass2)(VkCommandBuffer commandBuffer,
        * ROGUE_CR_ISP_CTL::upass_start.
        */
       rp_info->isp_userpass = 0;
+      rp_info->subpass_idx++;
+
+      pvr_perform_start_of_render_clears(cmd_buffer, false);
+   } else {
+      rp_info->subpass_idx++;
    }
 
    hw_subpass = &next_hw_render->subpasses[next_map->subpass];
@@ -10154,8 +10159,6 @@ void PVR_PER_ARCH(CmdNextSubpass2)(VkCommandBuffer commandBuffer,
        !hw_subpass_load_op) {
       pvr_insert_transparent_obj(cmd_buffer, &state->current_sub_cmd->gfx);
    }
-
-   rp_info->subpass_idx++;
 
    rp_info->isp_userpass = pass->subpasses[rp_info->subpass_idx].isp_userpass;
    state->dirty.isp_userpass = true;
@@ -10267,7 +10270,7 @@ static bool pvr_is_stencil_store_load_needed(
 }
 
 VkResult
-pvr_cmd_buffer_insert_mid_frag_barrier_event(struct pvr_cmd_buffer *cmd_buffer,
+PVR_PER_ARCH(cmd_buffer_insert_mid_frag_barrier_event)(struct pvr_cmd_buffer *cmd_buffer,
                                              uint32_t src_stage_mask,
                                              uint32_t dst_stage_mask)
 {
@@ -10451,7 +10454,7 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
 
    if (is_stencil_store_load_needed) {
       assert(render_pass);
-      result = pvr_cmd_buffer_insert_mid_frag_barrier_event(cmd_buffer,
+      result = pvr_arch_cmd_buffer_insert_mid_frag_barrier_event(cmd_buffer,
                                                             src_stage_mask,
                                                             dst_stage_mask);
       if (result != VK_SUCCESS)
