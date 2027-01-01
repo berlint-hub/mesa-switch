@@ -786,6 +786,16 @@ nouveau_screen_init(struct nouveau_screen *screen, struct nouveau_device *dev)
 #endif
    screen->mm_GART = nouveau_mm_create(dev, gart_domain, &mm_config);
    screen->mm_VRAM = nouveau_mm_create(dev, NOUVEAU_BO_VRAM, &mm_config);
+#ifdef __SWITCH__
+   /* Write-only staging copies of textures, always CPU-uncached: nothing reads
+    * them back. Loading a level needs many at once and playing it few.
+    */
+   screen->mm_upload =
+      nouveau_mm_create(dev, NOUVEAU_BO_GART | NOUVEAU_BO_MAP |
+                             NOUVEAU_BO_COHERENT | NOUVEAU_BO_SWITCH_GPU_CACHED,
+                        &mm_config);
+   nouveau_mm_set_free_limit(screen->mm_upload, 16u << 20);
+#endif
 
    return 0;
 
@@ -806,6 +816,9 @@ nouveau_screen_fini(struct nouveau_screen *screen)
 
    nouveau_mm_destroy(screen->mm_GART);
    nouveau_mm_destroy(screen->mm_VRAM);
+#ifdef __SWITCH__
+   nouveau_mm_destroy(screen->mm_upload);
+#endif
 
    nouveau_pushbuf_destroy(&screen->pushbuf);
 

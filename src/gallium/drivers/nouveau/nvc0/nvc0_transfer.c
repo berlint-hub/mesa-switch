@@ -1,11 +1,13 @@
 
 #include "util/format/u_format.h"
 
+#include "nouveau_mm.h"
 #include "nvc0/nvc0_context.h"
 
 struct nvc0_transfer {
    struct pipe_transfer base;
    struct nv50_m2mf_rect rect[2];
+   struct nouveau_mm_allocation *mm; /* rect[1].bo is a slab's then */
    uint32_t nblocksx;
    uint16_t nblocksy;
    uint16_t nlayers;
@@ -460,6 +462,38 @@ nvc0_miptree_transfer_map(struct pipe_context *pctx,
 
    unsigned bo_flags = NOUVEAU_BO_GART | NOUVEAU_BO_MAP;
 #ifdef __SWITCH__
+   /* A part of a slab, which is free again once the fence after the copy has
+    * passed. A BO of its own is an NvMap, an address range and a mapping made
+    * and taken down for every upload, a system call each. Its map needs no
+    * wait: the part is not in use, only others of the slab may be.
+    */
+   if ((usage & PIPE_MAP_READ_WRITE) == PIPE_MAP_WRITE &&
+       nvc0->base.screen->mm_upload &&
+       (uint64_t)size * tx->nlayers <= NOUVEAU_MM_MAX_SIZE) {
+      struct nouveau_bo *bo = NULL;
+      uint32_t offset = 0;
+
+      tx->mm = nouveau_mm_allocate(nvc0->base.screen->mm_upload,
+                                   MAX2(size * tx->nlayers, 1), &bo, &offset);
+      if (tx->mm && (bo->map ||
+                     !BO_MAP(nvc0->base.screen, bo, 0, NULL))) {
+         tx->rect[1].bo = bo;
+         tx->rect[1].base = offset;
+         tx->rect[1].cpp = tx->rect[0].cpp;
+         tx->rect[1].width = tx->nblocksx;
+         tx->rect[1].height = tx->nblocksy;
+         tx->rect[1].depth = 1;
+         tx->rect[1].pitch = tx->base.stride;
+         tx->rect[1].domain = NOUVEAU_BO_GART;
+         *ptransfer = &tx->base;
+         return (uint8_t *)bo->map + offset;
+      }
+      if (tx->mm)
+         nouveau_mm_free(tx->mm);
+      tx->mm = NULL;
+      nouveau_bo_ref(NULL, &bo);
+   }
+
    /* Nothing reads a write-only staging copy back, so an uncached map spares
     * both the publication and the cache lines the upload would evict.
     */
@@ -552,8 +586,13 @@ nvc0_miptree_transfer_unmap(struct pipe_context *pctx,
       NOUVEAU_DRV_STAT(&nvc0->screen->base, tex_transfers_wr, 1);
 
       /* Allow the copies above to finish executing before freeing the source */
-      nouveau_fence_work(nvc0->base.fence,
-                         nouveau_fence_unref_bo, tx->rect[1].bo);
+      if (tx->mm) {
+         nouveau_fence_work(nvc0->base.fence, nouveau_mm_free_work, tx->mm);
+         nouveau_bo_ref(NULL, &tx->rect[1].bo);
+      } else {
+         nouveau_fence_work(nvc0->base.fence,
+                            nouveau_fence_unref_bo, tx->rect[1].bo);
+      }
    } else {
       nouveau_bo_ref(NULL, &tx->rect[1].bo);
    }

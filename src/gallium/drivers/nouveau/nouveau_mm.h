@@ -4,6 +4,9 @@
 union nouveau_bo_config;
 struct nouveau_mman;
 
+/* What a slab has parts for; beyond that there is a BO of its own. */
+#define NOUVEAU_MM_MAX_SIZE (1u << 21)
+
 /* Since a resource can be migrated, we need to decouple allocations from
  * them. This struct is linked with fences for delayed freeing of allocs.
  */
@@ -18,6 +21,9 @@ nouveau_mm_create(struct nouveau_device *, uint32_t domain,
 
 extern void
 nouveau_mm_destroy(struct nouveau_mman *);
+
+extern void
+nouveau_mm_set_free_limit(struct nouveau_mman *, uint64_t bytes);
 
 extern struct nouveau_mm_allocation *
 nouveau_mm_allocate(struct nouveau_mman *, uint32_t size,

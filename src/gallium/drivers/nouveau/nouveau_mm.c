@@ -24,6 +24,7 @@
 
 #define MM_MIN_SIZE (1 << MM_MIN_ORDER)
 #define MM_MAX_SIZE (1 << MM_MAX_ORDER)
+static_assert(MM_MAX_SIZE == NOUVEAU_MM_MAX_SIZE, "what nouveau_mm.h says");
 
 struct mm_bucket {
    struct list_head free;
@@ -39,6 +40,9 @@ struct nouveau_mman {
    uint32_t domain;
    union nouveau_bo_config config;
    uint64_t allocated;
+   uint64_t free_limit;    /* of what is kept in slabs nobody uses, 0 for all */
+   uint64_t free_bytes;    /* and what that is now, counted with a limit only */
+   uint32_t free_clock;
 };
 
 struct mm_slab {
@@ -48,6 +52,7 @@ struct mm_slab {
    int order;
    int count;
    int free;
+   uint32_t unused_since;  /* free_clock then */
    uint32_t bits[0];
 };
 
@@ -151,11 +156,14 @@ mm_slab_new(struct nouveau_mman *cache, struct mm_bucket *bucket, int chunk_orde
    slab->cache = cache;
    slab->order = chunk_order;
    slab->count = slab->free = size >> chunk_order;
+   slab->unused_since = 0;
 
    assert(bucket == mm_bucket_by_order(cache, chunk_order));
    list_add(&slab->head, &bucket->free);
 
    p_atomic_add(&cache->allocated, size);
+   if (cache->free_limit)
+      p_atomic_add(&cache->free_bytes, size);
 
    if (nouveau_mesa_debug)
       debug_printf("MM: new slab, total memory = %"PRIu64" KiB\n",
@@ -212,6 +220,9 @@ nouveau_mm_allocate(struct nouveau_mman *cache,
 
       list_del(&slab->head);
       list_add(&slab->head, &bucket->used);
+      if (cache->free_limit)
+         p_atomic_add(&cache->free_bytes,
+                      -(int64_t)mm_default_slab_size(slab->order));
    }
 
    *offset = mm_slab_alloc(slab) << slab->order;
@@ -230,18 +241,81 @@ nouveau_mm_allocate(struct nouveau_mman *cache,
    return alloc;
 }
 
+/* Gives back the slab nobody needed for the longest time, of whatever size its
+ * parts are: what loading a level left must not take the place of what playing
+ * it needs. True when there is still more than the limit.
+ */
+static bool
+mm_give_back_oldest(struct nouveau_mman *cache)
+{
+   struct mm_bucket *oldest = NULL;
+   struct mm_slab *slab = NULL;
+   uint32_t since = 0;
+   uint64_t left;
+   int i;
+
+   for (i = 0; i < MM_NUM_BUCKETS; ++i) {
+      struct mm_bucket *bucket = &cache->bucket[i];
+
+      simple_mtx_lock(&bucket->lock);
+      if (!list_is_empty(&bucket->free)) {
+         slab = list_entry(bucket->free.prev, struct mm_slab, head);
+         if (!oldest || (int32_t)(slab->unused_since - since) < 0) {
+            oldest = bucket;
+            since = slab->unused_since;
+         }
+      }
+      simple_mtx_unlock(&bucket->lock);
+   }
+   if (!oldest)
+      return false;
+
+   slab = NULL;
+   left = 0;
+   simple_mtx_lock(&oldest->lock);
+   if (!list_is_empty(&oldest->free)) {
+      slab = list_entry(oldest->free.prev, struct mm_slab, head);
+      list_del(&slab->head);
+
+      const uint32_t size = mm_default_slab_size(slab->order);
+      p_atomic_add(&cache->allocated, -(int64_t)size);
+      left = p_atomic_add_return(&cache->free_bytes, -(int64_t)size);
+   }
+   simple_mtx_unlock(&oldest->lock);
+   if (!slab)
+      return false;   /* in use again, and no longer counted */
+
+   nouveau_bo_ref(NULL, &slab->bo);
+   FREE(slab);
+   return left > cache->free_limit;
+}
+
 void
 nouveau_mm_free(struct nouveau_mm_allocation *alloc)
 {
    struct mm_slab *slab = (struct mm_slab *)alloc->priv;
-   struct mm_bucket *bucket = mm_bucket_by_order(slab->cache, slab->order);
+   struct nouveau_mman *cache = slab->cache;
+   struct mm_bucket *bucket = mm_bucket_by_order(cache, slab->order);
+   bool over = false;
 
    simple_mtx_lock(&bucket->lock);
    mm_slab_free(slab, alloc->offset >> slab->order);
 
    if (slab->free == slab->count) {
+      const uint32_t size = mm_default_slab_size(slab->order);
+
       list_del(&slab->head);
-      list_addtail(&slab->head, &bucket->free);
+      if (cache->free_limit) {
+         /* The next one is taken from the front, so the last of the list is
+          * the one that was not needed for the longest time.
+          */
+         slab->unused_since = p_atomic_inc_return(&cache->free_clock);
+         list_add(&slab->head, &bucket->free);
+         over = p_atomic_add_return(&cache->free_bytes, size) >
+                cache->free_limit;
+      } else {
+         list_addtail(&slab->head, &bucket->free);
+      }
    } else
    if (slab->free == 1) {
       list_del(&slab->head);
@@ -249,6 +323,8 @@ nouveau_mm_free(struct nouveau_mm_allocation *alloc)
    }
    simple_mtx_unlock(&bucket->lock);
 
+   while (over)
+      over = mm_give_back_oldest(cache);
    FREE(alloc);
 }
 
@@ -272,6 +348,9 @@ nouveau_mm_create(struct nouveau_device *dev, uint32_t domain,
    cache->domain = domain;
    cache->config = *config;
    cache->allocated = 0;
+   cache->free_limit = 0;
+   cache->free_bytes = 0;
+   cache->free_clock = 0;
 
    for (i = 0; i < MM_NUM_BUCKETS; ++i) {
       list_inithead(&cache->bucket[i].free);
@@ -281,6 +360,16 @@ nouveau_mm_create(struct nouveau_device *dev, uint32_t domain,
    }
 
    return cache;
+}
+
+/* Before anything is allocated. Of the slabs nobody uses so many bytes are
+ * kept at most and the others are given back, instead of all kept for good.
+ */
+void
+nouveau_mm_set_free_limit(struct nouveau_mman *cache, uint64_t bytes)
+{
+   if (cache)
+      cache->free_limit = bytes;
 }
 
 static inline void
